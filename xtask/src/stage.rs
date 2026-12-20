@@ -271,8 +271,8 @@ fn stage_macos(context: &Context, target: Target, payload: &Path) -> Result<()> 
             )?;
             tools::run(
                 tools::command("lipo", &context.workspace)
-                    .args(["-verify_arch", "x86_64", "arm64"])
-                    .arg(output),
+                    .arg(output)
+                    .args(["-verify_arch", "x86_64", "arm64"]),
                 "Verify both universal executable architectures",
             )?;
             mode(output, 0o755)?;

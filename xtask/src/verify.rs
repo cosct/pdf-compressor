@@ -554,9 +554,11 @@ fn verify_dmg(context: &Context, asset: &Path) -> Result<()> {
         let (gui, cli) = executable_paths(&mount, &context.release, Target::MacUniversal);
         for binary in [gui, cli] {
             tools::run(
-                tools::command("lipo", work.path())
-                    .args(["-verify_arch", "x86_64", "arm64"])
-                    .arg(binary),
+                tools::command("lipo", work.path()).arg(binary).args([
+                    "-verify_arch",
+                    "x86_64",
+                    "arm64",
+                ]),
                 "Verify universal architecture slices in the DMG payload",
             )?;
         }
