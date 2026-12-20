@@ -237,8 +237,13 @@ fn production_color_target_and_delete_controls_use_real_input(cx: &mut TestAppCo
         assert!(view.target_mode);
         assert_eq!(view.selected_settings().target_file_size_mb, Some(5.));
     });
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
     click(cx, window, "target-size-mb");
-    press_key(cx, window, "ctrl-a");
+    press_key(cx, window, select_all);
     cx.simulate_input(window, "2.5");
     press_key(cx, window, "enter");
     cx.update(|cx| {
@@ -248,7 +253,7 @@ fn production_color_target_and_delete_controls_use_real_input(cx: &mut TestAppCo
         )
     });
     click(cx, window, "target-size-mb");
-    press_key(cx, window, "ctrl-a");
+    press_key(cx, window, select_all);
     cx.simulate_input(window, "0");
     press_key(cx, window, "enter");
     cx.run_until_parked();
@@ -262,7 +267,7 @@ fn production_color_target_and_delete_controls_use_real_input(cx: &mut TestAppCo
     cx.run_until_parked();
     cx.update(|cx| assert!(view.read(cx).main_target_invalid(cx)));
     click(cx, window, "target-size-mb");
-    press_key(cx, window, "ctrl-a");
+    press_key(cx, window, select_all);
     cx.simulate_input(window, "3");
     cx.update(|cx| assert!(!view.read(cx).main_target_invalid(cx)));
     press_key(cx, window, "enter");

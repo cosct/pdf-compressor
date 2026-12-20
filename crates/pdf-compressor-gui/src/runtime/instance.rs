@@ -324,7 +324,7 @@ impl SingleInstance {
                     match listener.accept() {
                         Ok(stream) => {
                             let mut connection = Connection(stream);
-                            serve_connection(&mut connection.0, &identity, &*callback);
+                            serve_connection(&mut connection, &identity, &*callback);
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(POLL_INTERVAL)
@@ -369,6 +369,54 @@ impl Drop for Connection {
             let Stream::NamedPipe(stream) = &self.0;
             stream.inner().assume_flushed();
         }
+    }
+}
+
+impl Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        {
+            // interprocess 2.4.10 downgrades Win32 ERROR_NO_DATA (232) on
+            // PIPE_NOWAIT pipes into Ok(0) via ErrorKind::BrokenPipe. Peek first
+            // so "no bytes yet" yields WouldBlock while an actual disconnect
+            // yields Ok(0).
+            let available = match windows_identity::peek_pipe(&self.0) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Ok(available) => available,
+                Err(_) => return Ok(0),
+            };
+            let to_read = buf.len().min(available);
+            if to_read == 0 {
+                return Ok(0);
+            }
+            self.0.read(&mut buf[..to_read])
+        }
+        #[cfg(not(windows))]
+        {
+            self.0.read(buf)
+        }
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        {
+            match self.0.write(buf) {
+                Ok(0) if !buf.is_empty() && windows_identity::peek_pipe(&self.0).is_ok() => {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+                other => other,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.0.write(buf)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -424,10 +472,10 @@ fn forward_message_attempt(
     let mut connection = Connection(stream);
     verify_peer(&connection.0, &endpoint.identity).map_err(ForwardError::Fatal)?;
     let encoded = message.encode().map_err(ForwardError::Fatal)?;
-    write_bounded(&mut connection.0, &encoded, deadline).map_err(ForwardError::Fatal)?;
+    write_bounded(&mut connection, &encoded, deadline).map_err(ForwardError::Fatal)?;
     // A successful write is NOT a handoff. Missing, malformed or mismatched
     // ACKs fail explicitly, and are not retried into a second window.
-    let bytes = read_frame(&mut connection.0, 1_024, deadline).map_err(ForwardError::Fatal)?;
+    let bytes = read_frame(&mut connection, 1_024, deadline).map_err(ForwardError::Fatal)?;
     let ack: Acknowledgement = serde_json::from_slice(&bytes)
         .map_err(invalid)
         .map_err(ForwardError::Fatal)?;
@@ -436,7 +484,7 @@ fn forward_message_attempt(
             "invalid acknowledgement from existing instance",
         )));
     }
-    let _ = write_bounded(&mut connection.0, b"received\n", deadline);
+    let _ = write_bounded(&mut connection, b"received\n", deadline);
     match ack.status {
         AckStatus::Accepted => Ok(true),
         AckStatus::Rejected => Err(ForwardError::Fatal(io::Error::other(format!(
@@ -451,15 +499,15 @@ fn forward_message_attempt(
 }
 
 fn serve_connection(
-    stream: &mut Stream,
+    connection: &mut Connection,
     identity: &Identity,
     callback: &impl Fn(Vec<PathBuf>) -> Result<(), AdmissionError>,
 ) {
     let deadline = Instant::now() + IO_TIMEOUT;
-    if verify_peer(stream, identity).is_err() {
+    if verify_peer(&connection.0, identity).is_err() {
         return;
     }
-    let decoded = read_frame(stream, MAX_MESSAGE_BYTES, deadline)
+    let decoded = read_frame(connection, MAX_MESSAGE_BYTES, deadline)
         .and_then(|bytes| OpenPdfMessage::decode(&bytes));
     let ack = match decoded {
         Ok((message, paths)) => {
@@ -489,8 +537,8 @@ fn serve_connection(
     };
     bytes.push(b'\n');
     let ack_deadline = Instant::now() + ACK_TIMEOUT;
-    if write_bounded(stream, &bytes, ack_deadline).is_ok() {
-        let _ = read_frame(stream, 16, ack_deadline);
+    if write_bounded(connection, &bytes, ack_deadline).is_ok() {
+        let _ = read_frame(connection, 16, ack_deadline);
     }
 }
 
@@ -833,7 +881,7 @@ fn verify_peer(stream: &Stream, identity: &Identity) -> io::Result<()> {
 mod windows_identity {
     use super::*;
     use std::{
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
         ptr,
     };
     use windows_sys::Win32::{
@@ -844,10 +892,33 @@ mod windows_identity {
             },
             GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
-        System::Threading::{
-            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        System::{
+            Pipes::PeekNamedPipe,
+            Threading::{
+                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
         },
     };
+
+    pub fn peek_pipe(stream: &Stream) -> io::Result<usize> {
+        let Stream::NamedPipe(pipe) = stream;
+        let mut available: u32 = 0;
+        // SAFETY: querying available bytes only; no read buffer is supplied.
+        if unsafe {
+            PeekNamedPipe(
+                pipe.as_handle().as_raw_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut available,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(available as usize)
+    }
 
     pub fn current_sid() -> io::Result<String> {
         // SAFETY: GetCurrentProcess returns a pseudo-handle that must not be closed.
@@ -1098,7 +1169,7 @@ mod tests {
                 }
             };
             read_frame(
-                &mut connection.0,
+                &mut connection,
                 MAX_MESSAGE_BYTES,
                 Instant::now() + IO_TIMEOUT,
             )
@@ -1122,16 +1193,11 @@ mod tests {
         for bytes in [b"not json\n".to_vec(), vec![b'x'; MAX_MESSAGE_BYTES + 1]] {
             let deadline = Instant::now() + IO_TIMEOUT;
             let mut connection = Connection(endpoint.connect(deadline).unwrap());
-            write_bounded(&mut connection.0, &bytes, deadline).unwrap();
-            let raw = read_frame(&mut connection.0, 1_024, Instant::now() + IO_TIMEOUT).unwrap();
+            write_bounded(&mut connection, &bytes, deadline).unwrap();
+            let raw = read_frame(&mut connection, 1_024, Instant::now() + IO_TIMEOUT).unwrap();
             let ack: Acknowledgement = serde_json::from_slice(&raw).unwrap();
             assert_eq!(ack.status, AckStatus::Rejected);
-            write_bounded(
-                &mut connection.0,
-                b"received\n",
-                Instant::now() + IO_TIMEOUT,
-            )
-            .unwrap();
+            write_bounded(&mut connection, b"received\n", Instant::now() + IO_TIMEOUT).unwrap();
         }
         assert_eq!(count.load(Ordering::Relaxed), 0);
     }
@@ -1378,8 +1444,8 @@ mod tests {
         let deadline = Instant::now() + IO_TIMEOUT;
         let message = OpenPdfMessage::new(&[]);
         let mut silent_receipt = Connection(endpoint.connect(deadline).unwrap());
-        write_bounded(&mut silent_receipt.0, &message.encode().unwrap(), deadline).unwrap();
-        let raw = read_frame(&mut silent_receipt.0, 1_024, deadline).unwrap();
+        write_bounded(&mut silent_receipt, &message.encode().unwrap(), deadline).unwrap();
+        let raw = read_frame(&mut silent_receipt, 1_024, deadline).unwrap();
         let ack: Acknowledgement = serde_json::from_slice(&raw).unwrap();
         assert_eq!(ack.status, AckStatus::Accepted);
         // Deliberately omit the "received\n" frame while keeping the socket open.

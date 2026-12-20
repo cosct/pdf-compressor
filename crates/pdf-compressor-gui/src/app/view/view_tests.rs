@@ -14,11 +14,20 @@ fn open_with_state_path(
     cx: &mut TestAppContext,
     path: Option<PathBuf>,
 ) -> (gpui::AnyWindowHandle, Entity<AppView>) {
+    open_with_size_and_state_path(cx, 1200., 860., path)
+}
+
+fn open_with_size_and_state_path(
+    cx: &mut TestAppContext,
+    width: f32,
+    height: f32,
+    path: Option<PathBuf>,
+) -> (gpui::AnyWindowHandle, Entity<AppView>) {
     let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         let bounds = Bounds {
             origin: point(px(0.), px(0.)),
-            size: size(px(1200.), px(860.)),
+            size: size(px(width), px(height)),
         };
         gpui_kit::open_window(
             WindowOptions {
@@ -415,7 +424,7 @@ fn settings_toggle_reopens_a_single_update_check_without_changing_queue(cx: &mut
     let calls = Arc::new(AtomicUsize::new(0));
     let opened = Arc::new(Mutex::new(Vec::new()));
     let recorded = opened.clone();
-    let (window, view) = open_with_window(cx);
+    let (window, view) = open_with_size_and_state_path(cx, 1200., 980., None);
     cx.run_until_parked();
     let before = cx.update(|cx| {
         view.update(cx, |view, _| {
