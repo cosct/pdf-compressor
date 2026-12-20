@@ -402,8 +402,14 @@ impl Write for Connection {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         #[cfg(windows)]
         {
-            match self.0.write(buf) {
-                Ok(0) if !buf.is_empty() && windows_identity::peek_pipe(&self.0).is_ok() => {
+            // interprocess defaults named-pipe buffers to 512 bytes; on a
+            // PIPE_NOWAIT pipe, a single WriteFile larger than the pipe buffer
+            // returns 0 bytes written forever instead of performing a partial
+            // write. Chunk writes to <= 512 bytes so bounded handoffs make
+            // steady progress up to MAX_MESSAGE_BYTES.
+            let chunk = &buf[..buf.len().min(512)];
+            match self.0.write(chunk) {
+                Ok(0) if !chunk.is_empty() && windows_identity::peek_pipe(&self.0).is_ok() => {
                     Err(io::Error::from(io::ErrorKind::WouldBlock))
                 }
                 other => other,
@@ -1373,10 +1379,10 @@ mod tests {
             std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
             let (stream, _) = raw_listener.accept().unwrap();
             stream.set_nonblocking(true).unwrap();
-            let mut stream = Stream::from(interprocess::os::unix::uds_local_socket::Stream::from(
-                stream,
+            let mut connection = Connection(Stream::from(
+                interprocess::os::unix::uds_local_socket::Stream::from(stream),
             ));
-            serve_connection(&mut stream, &identity, &|paths| {
+            serve_connection(&mut connection, &identity, &|paths| {
                 tx.send(paths).unwrap();
                 Ok(())
             });
