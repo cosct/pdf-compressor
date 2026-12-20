@@ -128,18 +128,12 @@ pub(super) fn decode_jpx_stream(
 
     let width = shape.width;
     let height = shape.height;
-    let subsampled = components
-        .iter()
-        .any(|component| component.width() != width || component.height() != height);
-    let planes: Vec<Vec<u8>> = components
-        .iter()
-        .map(|component| component_plane(component, width, height))
-        .collect();
-
     let mismatched_buffer = || AppError::PdfBuild("JPX decode produced mismatched buffer".into());
 
     // The PDF /ColorSpace reinterprets the samples when it declares an
     // Indexed palette: a single component carries indices, not gray levels.
+    // Handle this before extracting all component planes so we never decode
+    // the index plane twice, and release OpenJPEG's buffer before expansion.
     if let Some(info) = color_space {
         if let DecodeColorSpace::Indexed {
             base_channels,
@@ -158,9 +152,11 @@ pub(super) fn decode_jpx_stream(
                 ));
             }
             let indices = component_plane(component, width, height);
+            drop(image);
             let pixels =
                 super::colorspace::expand_indexed_samples(&indices, *base_channels, palette)
                     .map_err(AppError::PdfBuild)?;
+            drop(indices);
             return match *base_channels {
                 1 => image::GrayImage::from_raw(width, height, pixels)
                     .map(DynamicImage::ImageLuma8)
@@ -178,43 +174,82 @@ pub(super) fn decode_jpx_stream(
         }
     }
 
-    match planes.as_slice() {
-        [gray] => image::GrayImage::from_raw(width, height, gray.clone())
-            .map(DynamicImage::ImageLuma8)
-            .ok_or_else(mismatched_buffer),
-        [first, second, third] => {
+    let subsampled = components
+        .iter()
+        .any(|component| component.width() != width || component.height() != height);
+    let is_sycc = subsampled && matches!(image.color_space(), jpeg2k::ColorSpace::SYCC);
+    let component_count = components.len();
+    let planes: Vec<Vec<u8>> = components
+        .iter()
+        .map(|component| component_plane(component, width, height))
+        .collect();
+    // Release the 4-bytes/sample OpenJPEG image buffer before interleaving or
+    // color-converting the extracted u8 planes.
+    drop(image);
+
+    let mut planes_iter = planes.into_iter();
+    match component_count {
+        1 => {
+            let gray = planes_iter
+                .next()
+                .expect("component_count == 1 yields one plane");
+            image::GrayImage::from_raw(width, height, gray)
+                .map(DynamicImage::ImageLuma8)
+                .ok_or_else(mismatched_buffer)
+        }
+        3 => {
+            let first = planes_iter.next().expect("plane 0");
+            let second = planes_iter.next().expect("plane 1");
+            let third = planes_iter.next().expect("plane 2");
             // SYCC only changes the interpretation of subsampled
             // codestreams; full-grid three-component planes keep the
             // historical component→RGB assembly exactly.
-            let pixels = if subsampled && matches!(image.color_space(), jpeg2k::ColorSpace::SYCC) {
-                sycc_planes_to_rgb(first, second, third)
+            let pixels = if is_sycc {
+                sycc_planes_to_rgb(&first, &second, &third)
             } else {
-                let mut pixels = Vec::with_capacity(first.len() * 3);
-                for (r, (g, b)) in first.iter().zip(second.iter().zip(third)) {
-                    pixels.extend_from_slice(&[*r, *g, *b]);
+                let mut pixels = vec![0u8; first.len() * 3];
+                for (((&r, &g), &b), out) in first
+                    .iter()
+                    .zip(&second)
+                    .zip(&third)
+                    .zip(pixels.as_chunks_mut::<3>().0)
+                {
+                    *out = [r, g, b];
                 }
                 pixels
             };
+            drop((first, second, third));
             image::RgbImage::from_raw(width, height, pixels)
                 .map(DynamicImage::ImageRgb8)
                 .ok_or_else(mismatched_buffer)
         }
-        [cyan, magenta, yellow, key] if allow_cmyk => {
+        4 if allow_cmyk => {
+            let cyan = planes_iter.next().expect("plane 0");
+            let magenta = planes_iter.next().expect("plane 1");
+            let yellow = planes_iter.next().expect("plane 2");
+            let key = planes_iter.next().expect("plane 3");
             // CMYK planes convert through the shared chokepoint; JPX
             // codestreams carry no PDF-level ICC profile, so the calibrated
             // SWOP matrix applies (0 = no ink, same polarity as raw planes).
-            let mut plane = Vec::with_capacity(cyan.len() * 4);
-            for (c, (m, (y, k))) in cyan.iter().zip(magenta.iter().zip(yellow.iter().zip(key))) {
-                plane.extend_from_slice(&[*c, *m, *y, *k]);
+            let mut plane = vec![0u8; cyan.len() * 4];
+            for ((((&c, &m), &y), &k), out) in cyan
+                .iter()
+                .zip(&magenta)
+                .zip(&yellow)
+                .zip(&key)
+                .zip(plane.as_chunks_mut::<4>().0)
+            {
+                *out = [c, m, y, k];
             }
+            drop((cyan, magenta, yellow, key));
             let pixels = super::cmyk::cmyk_samples_to_rgb(&plane, None);
+            drop(plane);
             image::RgbImage::from_raw(width, height, pixels)
                 .map(DynamicImage::ImageRgb8)
                 .ok_or_else(mismatched_buffer)
         }
         _ => Err(AppError::PdfBuild(format!(
-            "JPX codestream has an unsupported component count: {}",
-            components.len()
+            "JPX codestream has an unsupported component count: {component_count}"
         ))),
     }
 }
@@ -280,6 +315,7 @@ pub(super) fn decode_smask_jpx(
         return None;
     }
     let plane = component_plane(component, width, height);
+    drop(image);
     image::GrayImage::from_raw(width, height, plane)
 }
 

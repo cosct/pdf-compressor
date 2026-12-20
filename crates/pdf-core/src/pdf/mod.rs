@@ -237,10 +237,57 @@ pub(crate) fn optional_integer(stream: &Stream, key: &[u8]) -> Option<i64> {
     }
 }
 
+/// Zero-allocation `Write` adapter that tracks total written bytes.
+/// With [`CountingWriter::sink`] it discards output bytes (measuring serialized
+/// PDF sizes without allocating a backing `Vec<u8>`); with [`CountingWriter::new`]
+/// it forwards every write while counting exact bytes emitted.
+pub(crate) struct CountingWriter<W> {
+    inner: W,
+    written: u64,
+}
+
+impl CountingWriter<std::io::Sink> {
+    pub(crate) fn sink() -> Self {
+        Self {
+            inner: std::io::sink(),
+            written: 0,
+        }
+    }
+}
+
+impl<W> CountingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self { inner, written: 0 }
+    }
+
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.written
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(buf)?;
+        self.written += buf.len() as u64;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[cfg(test)]
 mod optional_integer_tests {
     use super::*;
     use lopdf::dictionary;
+    use std::io::Write as _;
 
     #[test]
     fn optional_integer_reads_integer_and_truncated_real() {
@@ -260,5 +307,22 @@ mod optional_integer_tests {
         assert_eq!(optional_integer(&textual, b"Width"), None);
         let missing = Stream::new(dictionary! {}, Vec::new());
         assert_eq!(optional_integer(&missing, b"Width"), None);
+    }
+
+    #[test]
+    fn counting_writer_sink_and_passthrough_match_exact_byte_count() {
+        let mut sink = CountingWriter::sink();
+        sink.write_all(b"hello").unwrap();
+        let n = sink.write(b" world!").unwrap();
+        assert_eq!(n, 7);
+        sink.flush().unwrap();
+        assert_eq!(sink.bytes_written(), 12);
+
+        let mut buf = Vec::new();
+        let mut wrapped = CountingWriter::new(&mut buf);
+        wrapped.write_all(b"pdf-bytes").unwrap();
+        wrapped.flush().unwrap();
+        assert_eq!(wrapped.bytes_written(), 9);
+        assert_eq!(buf, b"pdf-bytes");
     }
 }

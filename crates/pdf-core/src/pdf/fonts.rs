@@ -77,15 +77,68 @@ struct Type0Candidate {
     mapping: CidMapping,
 }
 
+/// Fast dictionary-only probe: does the document contain at least one `Type0`
+/// Identity-H/V font pointing at a `FontFile2` or `FontFile3` stream? Used by
+/// `prepare_document` to decide whether the preceding resource-cleanup pass
+/// should retain decoded page contents for reuse here.
+pub(crate) fn has_subsettable_candidates(document: &Document) -> bool {
+    for object in document.objects.values() {
+        let Object::Dictionary(font_dict) = object else {
+            continue;
+        };
+        if !matches!(font_dict.get(b"Type"), Ok(Object::Name(kind)) if kind.as_slice() == b"Font") {
+            continue;
+        }
+        if !matches!(font_dict.get(b"Subtype"), Ok(Object::Name(kind)) if kind.as_slice() == b"Type0")
+        {
+            continue;
+        }
+        if !matches!(font_dict.get(b"Encoding"), Ok(Object::Name(encoding))
+            if matches!(encoding.as_slice(), b"Identity-H" | b"Identity-V"))
+        {
+            continue;
+        }
+        let Some(descendant_id) = font_dict
+            .get(b"DescendantFonts")
+            .ok()
+            .and_then(|entry| entry.as_array().ok())
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry.as_reference().ok())
+        else {
+            continue;
+        };
+        let Some(Object::Dictionary(descendant)) = document.objects.get(&descendant_id) else {
+            continue;
+        };
+        let Ok(Object::Name(descendant_kind)) = descendant.get(b"Subtype") else {
+            continue;
+        };
+        let has_program = match descendant_kind.as_slice() {
+            b"CIDFontType2" => font_file_key(document, descendant, b"FontFile2").is_some(),
+            b"CIDFontType0" => font_file_key(document, descendant, b"FontFile3").is_some(),
+            _ => false,
+        };
+        if has_program {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn subset_embedded_fonts(
     document: &mut Document,
+    cached_page_contents: HashMap<ObjectId, Content>,
     cancel_flag: &Arc<AtomicBool>,
     task_id: &str,
 ) -> Result<FontSubsetOutcome, AppError> {
-    let pages = document.get_pages();
-
     // --- Phase 1: index the eligible font chains ---
-    let candidates: HashMap<ObjectId, Type0Candidate> = index_candidates(document);
+    let (candidates, mut cff_programs) = index_candidates(document);
+    if candidates.is_empty() {
+        return Ok(FontSubsetOutcome::default());
+    }
+
+    let pages = document.get_pages();
+    let mut cached_page_contents = cached_page_contents;
 
     // --- Phase 2: collect the CIDs each content tree draws ---
     // One unresolvable `Tf` name could be a resource-inheritance fallback
@@ -104,9 +157,9 @@ pub(crate) fn subset_embedded_fonts(
             Some(resources) => resources,
             None => continue,
         };
-        let Some(content) =
+        let Some(content) = cached_page_contents.remove(&page_id).or_else(|| {
             decoded_page_content_with_limit(document, page_id, MAX_CONTENT_STREAM_BYTES)
-        else {
+        }) else {
             continue;
         };
         if !collect_context_cids(
@@ -120,6 +173,8 @@ pub(crate) fn subset_embedded_fonts(
             return Ok(FontSubsetOutcome::default());
         }
     }
+    // Release any unused cached content trees before Phase 3 allocates subsets.
+    drop(cached_page_contents);
 
     // --- Phase 3: subset per font file (candidates may share one program) ---
     let mut files: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
@@ -184,12 +239,17 @@ pub(crate) fn subset_embedded_fonts(
             continue;
         }
 
-        let Some(Object::Stream(font_file)) = document.objects.get(&font_file_id) else {
-            continue;
+        let original = match cff_programs.remove(&font_file_id) {
+            Some(cached) => cached,
+            None => {
+                let Some(Object::Stream(font_file)) = document.objects.get(&font_file_id) else {
+                    continue;
+                };
+                font_file
+                    .get_plain_content_with_limit(MAX_FONT_PROGRAM_BYTES)
+                    .unwrap_or_default()
+            }
         };
-        let original = font_file
-            .get_plain_content_with_limit(MAX_FONT_PROGRAM_BYTES)
-            .unwrap_or_default();
         if original.is_empty() {
             continue;
         }
@@ -299,9 +359,16 @@ pub(crate) fn subset_embedded_fonts(
 }
 
 /// Find `Type0 → CIDFontType0/2 → FontFile2/3` chains with an Identity
-/// encoding.
-fn index_candidates(document: &Document) -> HashMap<ObjectId, Type0Candidate> {
+/// encoding. Also returns the decompressed CFF program bytes for `CIDFontType0`
+/// candidates so Phase 3 can reuse them without a second Flate decompression.
+fn index_candidates(
+    document: &Document,
+) -> (
+    HashMap<ObjectId, Type0Candidate>,
+    HashMap<ObjectId, Vec<u8>>,
+) {
     let mut candidates = HashMap::new();
+    let mut cff_programs: HashMap<ObjectId, Vec<u8>> = HashMap::new();
     for (&object_id, object) in &document.objects {
         let Object::Dictionary(font_dict) = object else {
             continue;
@@ -325,7 +392,7 @@ fn index_candidates(document: &Document) -> HashMap<ObjectId, Type0Candidate> {
             .get(b"DescendantFonts")
             .ok()
             .and_then(|entry| entry.as_array().ok())
-            .and_then(|entries| entries.first().cloned())
+            .and_then(|entries| entries.first())
             .and_then(|entry| entry.as_reference().ok())
         else {
             continue;
@@ -376,8 +443,16 @@ fn index_candidates(document: &Document) -> HashMap<ObjectId, Type0Candidate> {
                 let Some(Object::Stream(font_file)) = document.objects.get(&font_file_id) else {
                     continue;
                 };
-                match cff_mapping(font_file) {
-                    Some(mapping) => (font_file_id, mapping),
+                match cff_mapping(
+                    font_file,
+                    cff_programs.get(&font_file_id).map(Vec::as_slice),
+                ) {
+                    Some((mapping, newly_decompressed)) => {
+                        if let Some(program) = newly_decompressed {
+                            cff_programs.insert(font_file_id, program);
+                        }
+                        (font_file_id, mapping)
+                    }
                     None => continue,
                 }
             }
@@ -393,7 +468,7 @@ fn index_candidates(document: &Document) -> HashMap<ObjectId, Type0Candidate> {
             },
         );
     }
-    candidates
+    (candidates, cff_programs)
 }
 
 /// Resolve `FontDescriptor → <key>` to the font file object id.
@@ -415,26 +490,33 @@ fn font_file_key(document: &Document, descendant: &Dictionary, key: &[u8]) -> Op
 /// Accepts bare CFF (`/CIDFontType0C`, the in-spec form, and the `/Type1C`
 /// label some producers mislabel CID programs with) and OpenType-wrapped
 /// CFF (`/OpenType`). Duplicate CIDs in the charset reject the font — the
-/// reverse mapping would be ambiguous.
-fn cff_mapping(font_file: &Stream) -> Option<CidMapping> {
-    let subtype = match font_file.dict.get(b"Subtype") {
-        Ok(Object::Name(subtype))
-            if matches!(
-                subtype.as_slice(),
-                b"CIDFontType0C" | b"Type1C" | b"OpenType"
-            ) =>
-        {
-            subtype.clone()
-        }
+/// reverse mapping would be ambiguous. Returns any newly decompressed program
+/// bytes so the caller can reuse them in Phase 3 without decompressing again.
+fn cff_mapping(
+    font_file: &Stream,
+    cached_program: Option<&[u8]>,
+) -> Option<(CidMapping, Option<Vec<u8>>)> {
+    let is_opentype = match font_file.dict.get(b"Subtype") {
+        Ok(Object::Name(subtype)) => match subtype.as_slice() {
+            b"OpenType" => true,
+            b"CIDFontType0C" | b"Type1C" => false,
+            _ => return None,
+        },
         _ => return None,
     };
-    let program = font_file
-        .get_plain_content_with_limit(MAX_FONT_PROGRAM_BYTES)
-        .ok()?;
-    let bare = if subtype.as_slice() == b"OpenType" {
-        cff::extract_cff_table(&program)?
+    let newly_decompressed = match cached_program {
+        Some(_) => None,
+        None => Some(
+            font_file
+                .get_plain_content_with_limit(MAX_FONT_PROGRAM_BYTES)
+                .ok()?,
+        ),
+    };
+    let program: &[u8] = cached_program.or(newly_decompressed.as_deref())?;
+    let bare = if is_opentype {
+        cff::extract_cff_table(program)?
     } else {
-        &program[..]
+        program
     };
     let font = cff::CffFont::parse(bare)?;
     if !font.is_cid_keyed() {
@@ -451,10 +533,13 @@ fn cff_mapping(font_file: &Stream) -> Option<CidMapping> {
             return None; // duplicate CID — ambiguous reverse mapping
         }
     }
-    Some(CidMapping::CffCharset {
-        cids_by_gid,
-        gid_by_cid,
-    })
+    Some((
+        CidMapping::CffCharset {
+            cids_by_gid,
+            gid_by_cid,
+        },
+        newly_decompressed,
+    ))
 }
 
 /// Annotation appearance streams carry their own content (and resources)
@@ -874,4 +959,54 @@ fn rewire_descendant_font(
     descendant.set("CIDToGIDMap", Object::Reference(map_id));
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_candidates_short_circuit_without_walking_pages() {
+        // A document with only a Type1 font has no subsettable candidates;
+        // even with an already-tripped cancel flag (checked only in Phase 3)
+        // and no pages, Phase 1 exits immediately with a zero outcome.
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf (Hello) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        assert!(!has_subsettable_candidates(&doc));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = subset_embedded_fonts(&mut doc, HashMap::new(), &cancel, "empty-test")
+            .expect("empty candidate pass succeeds");
+        assert_eq!(outcome.fonts_subsetted, 0);
+        assert_eq!(outcome.bytes_saved, 0);
+    }
 }

@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Error strings mirror frontend/src/locales/en.ts (error.* keys with
-         dots mapped to underscores for Android resource names). The Rust
+    <!-- Error strings mirror the shared native error catalog (error.* keys
+         with dots mapped to underscores for Android resource names). The Rust
          parity test in crates/pdf-core-ffi/tests/strings_parity.rs pins the
-         key set against the engine's closed error taxonomy. Mobile keeps
-         the {path}-free phrasing where SAF bytes carry no path. -->
+         key set against the engine's closed error taxonomy. Mobile keeps the
+         {path}-free phrasing where SAF bytes carry no path. -->
     <string name="error_missingInput">The selected file does not exist.</string>
     <string name="error_invalidPdfPath">The selected file is not a PDF.</string>
     <string name="error_inputTooLarge">This file is {size}, which exceeds the {limit} limit for safe processing on this device.</string>

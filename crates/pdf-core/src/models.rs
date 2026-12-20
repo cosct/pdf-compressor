@@ -1,6 +1,6 @@
 //! Shared request/response structures serialized between the engine and its
-//! clients (Tauri IPC, CLI output).
-//! 引擎与客户端（Tauri IPC、CLI 输出）之间序列化传输的共享请求/响应结构。
+//! native/Android clients and CLI output.
+//! 引擎与原生/Android 客户端及 CLI 输出之间序列化传输的共享请求/响应结构。
 
 use std::collections::BTreeMap;
 
@@ -51,7 +51,6 @@ pub fn migrate_cmyk_default_flip(version: u32, cmyk_conversion: &mut Option<bool
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct CompressionSettingsPayload {
     pub preset: Option<String>,
@@ -88,7 +87,6 @@ pub struct CompressionSettingsPayload {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct CompressPdfRequest {
     pub path: Option<String>,
@@ -117,7 +115,6 @@ pub struct CompressPdfRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct CompressScannedPdfRequest {
     pub path: Option<String>,
@@ -153,7 +150,6 @@ pub struct CompressScannedPdfRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct PresetProfilePayload {
     pub image_quality: u8,
@@ -194,7 +190,6 @@ impl Default for PresetProfilePayload {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct PresetUserConfigPayload {
     #[serde(default = "default_config_version")]
@@ -217,7 +212,6 @@ impl Default for PresetUserConfigPayload {
 /// optional — an explicit CLI flag wins first, then this profile, then the
 /// engine's built-in defaults.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct QuickProfilePayload {
     #[serde(default = "default_config_version")]
@@ -276,7 +270,6 @@ impl Default for QuickProfilePayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct BuildFeatures {
     /// Real CMYK→sRGB color management (`cmyk-cms` feature, vendored
@@ -292,7 +285,6 @@ pub struct BuildFeatures {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct BackendNotice {
     pub code: String,
@@ -322,7 +314,6 @@ impl BackendNotice {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressUpdate {
     pub phase: String,
@@ -349,7 +340,6 @@ impl ProgressUpdate {
 /// numbers are doubles; exact up to 2^53) and counts as `u32`, because the
 /// TypeScript bindings forbid BigInt-style integers to avoid precision loss.
 #[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisResponse {
     pub file_size_bytes: f64,
@@ -381,7 +371,6 @@ impl AnalysisResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct CompressionResponse {
     pub output_path: String,

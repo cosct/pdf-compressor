@@ -1,0 +1,21 @@
+#!/bin/sh
+# AppImage-local entry point. Nothing is installed into the host filesystem.
+set -eu
+
+if [ -z "${APPDIR:-}" ]; then
+    APPDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+fi
+export APPDIR
+export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
+# Preserve caller-provided LD_LIBRARY_PATH ahead of the AppDir fallback so
+# host driver/runtime overrides take precedence over bundled dlopen libraries
+# (binaries also carry $ORIGIN/../lib RUNPATH from linuxdeploy).
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$APPDIR/usr/lib"
+export XDG_DATA_DIRS="$APPDIR/usr/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}:/usr/local/share:/usr/share"
+
+# The bundled headless CLI remains usable without starting a GPUI window.
+if [ "${1:-}" = "--cli" ]; then
+    shift
+    exec "$APPDIR/usr/bin/pdf-compressor-cli" "$@"
+fi
+exec "$APPDIR/usr/bin/pdf-compressor" "$@"

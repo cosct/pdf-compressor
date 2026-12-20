@@ -6,39 +6,48 @@
 //! 1. The document is loaded and prepared **once** (dedupe, stream
 //!    compression, metadata removal) — those parts never change between
 //!    probes.
-//! 2. A baseline serialization of the prepared document fixes the size of the
-//!    non-image remainder plus the per-object framing, a constant across
-//!    rounds.
-//! 3. Each probe round only re-encodes images — decoded planes are cached
-//!    across rounds because JPEG decode results do not depend on quality —
-//!    and sums the encoded bytes in memory. No disk writes until the end.
-//! 4. Fitting candidates are serialized in memory to verify the estimate.
-//!    Only the final winning parameters are committed to the destination.
+//! 2. A zero-allocation baseline count (`CountingWriter::sink`) of the
+//!    prepared document fixes the size of the non-image remainder plus
+//!    per-object framing, a constant across rounds.
+//! 3. Each probe round only re-encodes images on a persistent worker pool
+//!    (reusing worker threads and per-worker SIMD resizers across rounds;
+//!    decoded planes stay cached within a linked memory budget) and sums the
+//!    encoded bytes in memory. No disk writes until the end.
+//! 4. Fast floor-feasibility checks shrink infeasible edges early, and guarded
+//!    log-space interpolation converges within `[lo, hi]` in far fewer rounds
+//!    than blind bisection.
+//! 5. Clear-margin intermediate fits defer `save_modern` until the boundary /
+//!    convergence; the winning round's compressed streams are retained and
+//!    moved by value into `document.objects` for a single final `save_modern`
+//!    (zero single-threaded re-encoding and zero `Stream::clone()`).
 
 use std::{
+    collections::HashMap,
     fs,
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
 };
 
-use lopdf::Document;
+use lopdf::{Document, ObjectId};
 
 use super::compressor::{
     build_output_path, ensure_input_size_supported, estimated_decoded_bitmap_bytes,
-    image_worker_count, prepare_document, CompressionStats,
+    image_worker_count_with_budget, prepare_document, CompressionStats,
 };
-use super::encode::{longest_edge, SkipPolicy};
+use super::encode::{longest_edge, ImageOptimization, SkipPolicy};
 use super::ensure_not_cancelled;
 use super::search::{
-    enforce_bitmap_cache_budget, materialize_image_entry, probe_image_at,
-    take_image_search_entries, ImageSearchEntry, RoundParams, SearchContext,
+    apply_optimizations_for_verification, commit_winning_optimizations, compute_cache_budget_bytes,
+    enforce_bitmap_cache_budget, probe_image_at, take_image_search_entries, ImageSearchEntry,
+    RoundParams, SearchRuntime, TARGET_SEARCH_TOTAL_MEMORY_BUDGET_BYTES,
 };
 use super::settings::CompressionSettings;
-use super::workers::run_worker_pool;
+use super::workers::PersistentWorkerPool;
+use super::CountingWriter;
 use crate::{
     error::AppError,
     models::{BackendNotice, CompressionResponse, ProgressUpdate},
@@ -265,19 +274,18 @@ where
 
     // --- Baseline: the prepared document with images still in place ---
     // Non-image content and per-object framing are constant across rounds,
-    // so one serialization fixes the additive constant of the size model.
-    // Probes then only sum the (re-)encoded image bytes. Pruning (but not
-    // renumbering — the scan's object ids must stay valid for the take below)
-    // matches the final save's object set; the residual id-width drift is a
-    // few bytes per object and covered by the post-materialize verification.
+    // so one zero-allocation CountingWriter serialization fixes the additive
+    // constant of the size model without buffering the entire PDF in memory.
+    // Pruning (but not renumbering — the scan's object ids must stay valid
+    // for the take below) matches the final save's object set; the residual
+    // id-width drift is a few bytes per object and covered by verification.
     ensure_not_cancelled(cancel_flag, task_id)?;
     document.prune_objects();
-    let mut baseline = Vec::new();
+    let mut baseline_counter = CountingWriter::sink();
     document
-        .save_modern(&mut baseline)
+        .save_modern(&mut baseline_counter)
         .map_err(|e| AppError::PdfBuild(format!("Failed to estimate the output size: {e}")))?;
-    let baseline_bytes = baseline.len() as u64;
-    drop(baseline);
+    let baseline_bytes = baseline_counter.bytes_written();
 
     // --- Move the image objects out as cached search entries ---
     let mut entries = take_image_search_entries(
@@ -293,45 +301,69 @@ where
         .sum();
     let constant_bytes = baseline_bytes.saturating_sub(original_image_bytes);
 
-    // --- Parameter search ---
-    // Classic bisection on JPEG quality for "the highest quality that fits":
-    // a fitting probe raises the floor so leftover budget is spent on quality,
-    // an over-budget probe lowers the ceiling. The search spans the FULL
-    // quality range and starts at the document's own largest image edge (i.e.
-    // no downscale) — the preset's quality/edge are hints, not ceilings.
-    // Capping at the preset would finish far under budget whenever the preset
-    // is more aggressive than the target needs (e.g. a "maximum" preset with
-    // a generous budget). The edge only shrinks after the whole quality range
-    // failed, and never while a fitting round is known.
+    // --- Linked memory budget + persistent worker pool across rounds ---
+    // Reserve the cache budget first, then size the worker pool from the
+    // remaining budget so retained bitmaps and active worker transient peaks
+    // stay under one combined ceiling. Workers persist across probe rounds
+    // (each holding one reusable SIMD Resizer), avoiding repeated thread
+    // creation and glibc malloc arena accumulation.
+    let cache_budget_bytes = compute_cache_budget_bytes(&entries);
+    let worker_memory_budget = TARGET_SEARCH_TOTAL_MEMORY_BUDGET_BYTES
+        .saturating_sub(cache_budget_bytes)
+        .max(TARGET_SEARCH_TOTAL_MEMORY_BUDGET_BYTES / 2);
+    let max_bitmap_estimate = entries
+        .iter()
+        .map(|entry| estimated_decoded_bitmap_bytes(&entry.stream))
+        .max()
+        .unwrap_or(0);
+    let worker_count = image_worker_count_with_budget(
+        entries.len().max(1),
+        max_bitmap_estimate,
+        worker_memory_budget,
+    );
+
     let skip_policy = SkipPolicy::for_document(entries.len(), settings.grayscale);
-    let search_context = SearchContext {
-        settings: &settings,
+    let runtime = Arc::new(SearchRuntime {
+        settings: settings.clone(),
         skip_policy,
-        cancel_flag,
-        task_id,
-    };
+        cancel_flag: Arc::clone(cancel_flag),
+        task_id: task_id.to_string(),
+        cache_budget_bytes,
+        retained_cache_bytes: Arc::new(AtomicU64::new(0)),
+    });
+    let mut executor = ProbeExecutor::new(entries.len(), worker_count, Arc::clone(&runtime));
     let materialize_context = MaterializeContext {
-        search: search_context,
+        settings: &settings,
         sink,
         original_size_bytes,
         started_at,
+        cancel_flag,
+        task_id,
     };
+
+    // Framing margin for deferring intermediate `save_modern` verifications:
+    // dictionary shape shifts and xref width changes stay well below 2% of
+    // target + 128 B/image + 8 KiB, so clear-margin intermediate fits skip
+    // full PDF serialization until the search approaches the boundary or
+    // converges. Final commit ALWAYS verifies exact bytes via `save_modern`.
+    let verify_margin = (entries.len() as u64)
+        .saturating_mul(128)
+        .saturating_add(8 * 1024)
+        .max(target_bytes / 50);
+
+    // --- Parameter search ---
     let mut lo = i32::from(MIN_SEARCH_QUALITY);
     let mut hi = i32::from(MAX_SEARCH_QUALITY);
     let mut edge = start_search_edge(&entries);
-    let mut best: Option<(RoundParams, TargetRunOutput)> = None;
-    let mut last_materialized: Option<RoundParams> = None;
-    // Previous probe (params, estimate, fits) for quality-blind round
-    // detection — see the note where it is consulted.
+    let mut edge_state = EdgeSearchState::default();
+    let mut prev_edge: Option<PrevEdgeSample> = None;
+    let mut best: Option<SavedRound> = None;
+    // Previous probe (params, estimate, fits) for quality-blind detection.
     let mut previous_probe: Option<(RoundParams, u64, bool)> = None;
-    // Smallest estimated probe — the best-effort fallback when nothing fits,
-    // so the final output is a measured near-minimum rather than a guess.
-    let mut smallest_probe: Option<(RoundParams, u64)> = None;
+    // Smallest estimated probe (with its already-compressed streams) — the
+    // best-effort fallback when nothing fits, avoiding any final re-encode.
+    let mut smallest_probe: Option<SavedRound> = None;
     let mut attempts = 0usize;
-    // The schedule can repeat identical (quality, edge) pairs after an edge
-    // reset. Identical parameters give an identical result, so reuse the
-    // estimate.
-    let mut last_probed: Option<(RoundParams, u64)> = None;
 
     while attempts < MAX_ATTEMPTS {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -339,22 +371,81 @@ where
         }
 
         if lo > hi {
-            if best.is_some() || edge <= MIN_SEARCH_EDGE {
+            if best.is_some() {
+                if let Some(candidate) = best.as_ref().filter(|c| c.verified_bytes.is_none()) {
+                    report_progress(ProgressUpdate::new("writing", 92.0));
+                    let failed_params = candidate.params;
+                    let verified = verify_round_bytes(
+                        &mut document,
+                        &mut entries,
+                        &candidate.optimizations,
+                        failed_params,
+                        &materialize_context,
+                        &mut stats,
+                    )?;
+                    if verified <= target_bytes {
+                        if let Some(candidate) = best.as_mut() {
+                            candidate.verified_bytes = Some(verified);
+                        }
+                        break;
+                    }
+                    // Optimistic intermediate fit exceeded the budget once
+                    // real PDF framing was included: narrow the ceiling and
+                    // keep searching below this quality.
+                    let failed_q = i32::from(failed_params.quality);
+                    let displaced = best.take();
+                    if smallest_probe
+                        .as_ref()
+                        .is_none_or(|s| verified < s.estimated_bytes)
+                    {
+                        if let Some(mut round) = displaced {
+                            round.estimated_bytes = verified;
+                            smallest_probe = Some(round);
+                        }
+                    }
+                    lo = i32::from(MIN_SEARCH_QUALITY);
+                    hi = failed_q - 1;
+                    edge_state.best_fit = None;
+                    edge_state.lowest_miss = Some((failed_q, verified));
+                    previous_probe = Some((failed_params, verified, false));
+                    continue;
+                }
                 break;
             }
-            // The entire quality range is over budget at this edge — shrink
-            // and restart the range from the top: bytes scale with the edge,
-            // so a quality that missed at the larger edge may fit at the
-            // smaller one, and pinning hi at the collapsing quality stranded
-            // the search at the floor with most of the budget unspent.
-            // (Quality-blind collapse below keeps the restart affordable.)
+            if edge <= MIN_SEARCH_EDGE {
+                break;
+            }
+            // The entire quality range is over budget at this edge — record
+            // the floor/top image byte observations for area-ratio prediction
+            // on the newly shrunk edge and reset the quality range.
+            let floor_img = edge_state
+                .lowest_miss
+                .map(|(_, bytes)| bytes.saturating_sub(constant_bytes))
+                .unwrap_or(0);
+            prev_edge = Some(PrevEdgeSample {
+                edge,
+                floor_image_bytes: floor_img,
+                top_image_bytes: edge_state
+                    .top_bytes
+                    .map(|bytes| bytes.saturating_sub(constant_bytes)),
+            });
             edge = shrink_search_edge(edge);
             lo = i32::from(MIN_SEARCH_QUALITY);
             hi = i32::from(MAX_SEARCH_QUALITY);
+            edge_state = EdgeSearchState::default();
         }
 
         let params = RoundParams {
-            quality: next_quality(attempts, lo, hi),
+            quality: choose_next_quality(
+                attempts,
+                lo,
+                hi,
+                target_bytes,
+                constant_bytes,
+                edge,
+                &edge_state,
+                prev_edge,
+            ),
             edge,
         };
         attempts += 1;
@@ -375,52 +466,79 @@ where
             ),
         );
 
-        let estimated = match last_probed {
-            Some((previous, previous_estimate)) if previous == params => previous_estimate,
-            _ => {
-                let estimate =
-                    constant_bytes + run_probe_round(&mut entries, params, &search_context)? as u64;
-                last_probed = Some((params, estimate));
-                if smallest_probe.is_none_or(|(_, size)| estimate < size) {
-                    smallest_probe = Some((params, estimate));
-                }
-                estimate
-            }
-        };
+        let (probe_image_bytes, round_optimizations) =
+            executor.run_round(&mut entries, params, &runtime)?;
+        let estimated = constant_bytes + probe_image_bytes as u64;
 
         let mut fits = false;
+        let mut observed_bytes = estimated;
         if estimated <= target_bytes {
-            // Materialize the round and verify against the real budget —
-            // the estimate ignores per-image dictionary shape shifts of a
-            // few dozen bytes, so trust the written file (or the serialized
-            // bytes), not the model.
-            report_progress(ProgressUpdate::new("writing", 92.0));
-            let run = materialize_round(
-                &mut document,
-                &mut entries,
-                params,
-                &materialize_context,
-                &mut stats,
-                false,
-            )?;
-            last_materialized = Some(params);
-            fits = run.response.compressed_size_bytes <= target_bytes as f64;
-
-            if fits {
-                best = Some((params, run));
-                // The budget has headroom: try to spend it on quality.
+            let near_boundary = estimated.saturating_add(verify_margin) > target_bytes
+                || i32::from(params.quality) >= hi
+                || attempts >= MAX_ATTEMPTS;
+            if near_boundary {
+                report_progress(ProgressUpdate::new("writing", 92.0));
+                let verified = verify_round_bytes(
+                    &mut document,
+                    &mut entries,
+                    &round_optimizations,
+                    params,
+                    &materialize_context,
+                    &mut stats,
+                )?;
+                observed_bytes = verified;
+                fits = verified <= target_bytes;
+                if fits {
+                    best = Some(SavedRound {
+                        params,
+                        optimizations: round_optimizations,
+                        estimated_bytes: estimated,
+                        verified_bytes: Some(verified),
+                    });
+                } else if best.is_none()
+                    && smallest_probe
+                        .as_ref()
+                        .is_none_or(|s| verified < s.estimated_bytes)
+                {
+                    smallest_probe = Some(SavedRound {
+                        params,
+                        optimizations: round_optimizations,
+                        estimated_bytes: verified,
+                        verified_bytes: Some(verified),
+                    });
+                }
+            } else {
+                // Clear margin below target with room left to raise quality:
+                // keep the compressed streams in `best` and defer `save_modern`
+                // until convergence or the boundary zone.
+                fits = true;
+                best = Some(SavedRound {
+                    params,
+                    optimizations: round_optimizations,
+                    estimated_bytes: estimated,
+                    verified_bytes: None,
+                });
             }
-            // An optimistic estimate (fits == false) remains only in memory;
-            // the finish step materializes the best verified round.
+        } else if best.is_none()
+            && smallest_probe
+                .as_ref()
+                .is_none_or(|s| estimated < s.estimated_bytes)
+        {
+            smallest_probe = Some(SavedRound {
+                params,
+                optimizations: round_optimizations,
+                estimated_bytes: estimated,
+                verified_bytes: None,
+            });
         }
+
+        edge_state.record(params.quality, observed_bytes, fits);
+
         // Quality-blind round detection: a round whose encoded contribution
-        // ignores quality (G4 products are the big one) yields
-        // byte-identical estimates across qualities. Two consecutive misses
-        // with identical estimates at the same edge mean the rest of the
-        // range re-proves the same miss — collapse now so the edge shrink
-        // (or the exit) arrives after two probes instead of seven. This is
-        // what keeps the top restart above compatible with the multi-shrink
-        // scan path inside the twelve-attempt budget.
+        // ignores quality (G4 products or skipped-only documents) yields
+        // byte-identical estimates across qualities. Two consecutive misses at
+        // the same edge collapse immediately to trigger an edge shrink; two
+        // consecutive fits at the same edge finish the search right away.
         let blind_miss =
             previous_probe.is_some_and(|(previous, previous_estimate, previous_fits)| {
                 previous.edge == params.edge
@@ -428,8 +546,17 @@ where
                     && !previous_fits
                     && !fits
             });
+        let blind_fit =
+            previous_probe.is_some_and(|(previous, previous_estimate, previous_fits)| {
+                previous.edge == params.edge
+                    && previous_estimate == estimated
+                    && previous_fits
+                    && fits
+            });
         let (next_lo, next_hi) = if blind_miss {
             (lo, lo - 1)
+        } else if blind_fit {
+            (hi + 1, hi)
         } else {
             update_quality_range(lo, hi, i32::from(params.quality), fits)
         };
@@ -438,46 +565,45 @@ where
         previous_probe = Some((params, estimated, fits));
     }
 
-    // --- Finish: keep the best verified fit, else best effort at the floor ---
-    let met = best.as_ref().map(|(params, _)| *params);
-    let mut run = match best {
-        Some((params, run))
-            if last_materialized == Some(params) && matches!(sink, TargetSink::Bytes) =>
-        {
-            run
-        }
-        Some((params, _)) => {
-            // Rebuild the winning round and commit it only now.
-            report_progress(ProgressUpdate::new("writing", 92.0));
-            materialize_round(
-                &mut document,
-                &mut entries,
-                params,
-                &materialize_context,
-                &mut stats,
-                true,
-            )?
-        }
+    // Release worker threads and their SIMD resizer buffers before final save.
+    drop(executor);
+
+    // --- Finish: zero-reencode commit of the winning (or smallest) round ---
+    let met = best.as_ref().map(|round| round.params);
+    let winner = match best.or(smallest_probe) {
+        Some(round) => round,
         None => {
-            // Best effort: the smallest estimated probe is a measured
-            // near-minimum; fall back to the floor when nothing was probed.
-            let final_params = smallest_probe
-                .map(|(params, _)| params)
-                .unwrap_or(RoundParams {
-                    quality: MIN_SEARCH_QUALITY,
-                    edge,
-                });
-            report_progress(ProgressUpdate::new("writing", 92.0));
-            materialize_round(
-                &mut document,
-                &mut entries,
-                final_params,
-                &materialize_context,
-                &mut stats,
-                true,
-            )?
+            // Defensive fallback (only reachable if MAX_ATTEMPTS == 0).
+            let fallback_params = RoundParams {
+                quality: MIN_SEARCH_QUALITY,
+                edge,
+            };
+            let mut resizer = fast_image_resize::Resizer::new();
+            let mut optimizations = HashMap::with_capacity(entries.len());
+            for entry in &mut entries {
+                probe_image_at(entry, fallback_params, &runtime, &mut resizer)?;
+                if let Some(opt) = entry.take_last_optimization(fallback_params) {
+                    optimizations.insert(entry.object_id, opt);
+                }
+            }
+            SavedRound {
+                params: fallback_params,
+                optimizations,
+                estimated_bytes: 0,
+                verified_bytes: None,
+            }
         }
     };
+
+    report_progress(ProgressUpdate::new("writing", 92.0));
+    let mut run = commit_final_round(
+        &mut document,
+        entries,
+        winner,
+        &materialize_context,
+        &mut stats,
+    )?;
+
     let met = met.filter(|_| run.response.compressed_size_bytes <= target_bytes as f64);
     run.response = with_target_notice(run.response, target_bytes, met);
 
@@ -528,16 +654,191 @@ where
     Ok(run)
 }
 
-/// Everything the materialize step needs besides the document and entries.
+/// Compressed per-image outputs retained from a winning (or smallest) probe
+/// round so final commit moves them straight into `document.objects` without
+/// single-threaded re-encoding.
+struct SavedRound {
+    params: RoundParams,
+    optimizations: HashMap<ObjectId, ImageOptimization>,
+    estimated_bytes: u64,
+    verified_bytes: Option<u64>,
+}
+
+/// Everything the verify/commit steps need besides the document and entries.
 struct MaterializeContext<'a> {
-    search: SearchContext<'a>,
+    settings: &'a CompressionSettings,
     sink: TargetSink<'a>,
     original_size_bytes: u64,
     started_at: Instant,
+    cancel_flag: &'a Arc<AtomicBool>,
+    task_id: &'a str,
 }
 
-/// Quality to probe next: the upper bound on the first attempt, then the
-/// midpoint of the remaining range. Always within `[MIN_SEARCH_QUALITY, MAX_SEARCH_QUALITY]`.
+/// Observed probe state at the current search edge for fast floor-feasibility
+/// checks and guarded log-space interpolation.
+#[derive(Default, Clone, Copy)]
+struct EdgeSearchState {
+    best_fit: Option<(i32, u64)>,
+    lowest_miss: Option<(i32, u64)>,
+    top_bytes: Option<u64>,
+    probes_at_edge: usize,
+    probed_floor: bool,
+    last_bracket_side: Option<bool>,
+    same_side_streak: usize,
+}
+
+impl EdgeSearchState {
+    fn record(&mut self, quality: u8, bytes: u64, fits: bool) {
+        let q = i32::from(quality);
+        if quality == MAX_SEARCH_QUALITY {
+            self.top_bytes = Some(bytes);
+        }
+        if quality == MIN_SEARCH_QUALITY {
+            self.probed_floor = true;
+        }
+        self.probes_at_edge += 1;
+        if fits {
+            if self.best_fit.is_none_or(|(best_q, _)| q > best_q) {
+                self.best_fit = Some((q, bytes));
+            }
+        } else if self.lowest_miss.is_none_or(|(miss_q, _)| q < miss_q) {
+            self.lowest_miss = Some((q, bytes));
+        }
+        if self.best_fit.is_some() && self.lowest_miss.is_some() {
+            if self.last_bracket_side == Some(fits) {
+                self.same_side_streak += 1;
+            } else {
+                self.last_bracket_side = Some(fits);
+                self.same_side_streak = 1;
+            }
+        }
+    }
+}
+
+/// Observations from the previous (larger) edge used to predict feasibility at
+/// the newly shrunk edge via area scaling `(edge_new / edge_old)^2`.
+#[derive(Clone, Copy)]
+struct PrevEdgeSample {
+    edge: u16,
+    floor_image_bytes: u64,
+    top_image_bytes: Option<u64>,
+}
+
+/// Log-space interpolation of JPEG quality between two measured `(q, image_bytes)`
+/// points (JPEG rate-distortion scales superlinearly with quality).
+fn interpolate_quality(q_lo: i32, b_lo: u64, q_hi: i32, b_hi: u64, target: u64) -> i32 {
+    let frac = if b_lo > 0 && b_hi > b_lo && target > b_lo && target < b_hi {
+        let ln_lo = (b_lo as f64).ln();
+        let ln_hi = (b_hi as f64).ln();
+        let ln_t = (target as f64).ln();
+        ((ln_t - ln_lo) / (ln_hi - ln_lo)).clamp(0.0, 1.0)
+    } else {
+        let span = b_hi.saturating_sub(b_lo).max(1) as f64;
+        (target.saturating_sub(b_lo) as f64 / span).clamp(0.0, 1.0)
+    };
+    (q_lo as f64 + frac * (q_hi - q_lo) as f64).round() as i32
+}
+
+/// Choose the next quality to probe within `[lo, hi]`:
+/// 1. First attempt starts at `hi` (`MAX_SEARCH_QUALITY`) so generous budgets
+///    finish in one probe.
+/// 2. After an edge shrink, area-ratio scaling `(edge_new / edge_old)^2`
+///    predicts whether `MIN_SEARCH_QUALITY` can fit; if not, probe the floor
+///    immediately so infeasible edges shrink in 1 probe instead of 7.
+/// 3. Before any fit at the current edge, a steep overshoot (>3× image budget)
+///    or two consecutive misses probes `MIN_SEARCH_QUALITY` immediately.
+/// 4. Inside an active `[best_fit, lowest_miss]` bracket, use guarded
+///    log-space interpolation clamped to `[lo, hi]`, falling back to midpoint
+///    whenever the same side updates twice in a row (preventing stagnation).
+#[allow(clippy::too_many_arguments)]
+fn choose_next_quality(
+    attempts: usize,
+    lo: i32,
+    hi: i32,
+    target_bytes: u64,
+    constant_bytes: u64,
+    edge: u16,
+    edge_state: &EdgeSearchState,
+    prev_edge: Option<PrevEdgeSample>,
+) -> u8 {
+    let min_q = i32::from(MIN_SEARCH_QUALITY);
+    let max_q = i32::from(MAX_SEARCH_QUALITY);
+    if lo >= hi {
+        return lo.min(hi).clamp(min_q, max_q) as u8;
+    }
+
+    // Newly shrunk edge: use area ratio against previous edge's observations.
+    if let Some(prev) = prev_edge.filter(|_| edge_state.probes_at_edge == 0) {
+        let area = (f64::from(edge) / f64::from(prev.edge.max(1))).powi(2);
+        let pred_floor_img = (prev.floor_image_bytes as f64 * area).round() as u64;
+        if constant_bytes.saturating_add(pred_floor_img) > target_bytes {
+            return MIN_SEARCH_QUALITY;
+        }
+        if let Some(top_img) = prev.top_image_bytes {
+            let pred_top_img = (top_img as f64 * area).round() as u64;
+            if constant_bytes.saturating_add(pred_top_img) <= target_bytes {
+                return hi.clamp(min_q, max_q) as u8;
+            }
+            let img_budget = target_bytes.saturating_sub(constant_bytes).max(1);
+            if pred_top_img > pred_floor_img {
+                let pred =
+                    interpolate_quality(min_q, pred_floor_img, max_q, pred_top_img, img_budget);
+                return pred.clamp(lo, hi).clamp(min_q, max_q) as u8;
+            }
+        }
+        return ((lo + hi) / 2).clamp(min_q, max_q) as u8;
+    }
+
+    if attempts == 0 {
+        return hi.clamp(min_q, max_q) as u8;
+    }
+
+    // No fitting probe at this edge yet: check floor feasibility early.
+    if edge_state.best_fit.is_none() {
+        if !edge_state.probed_floor {
+            let image_budget = target_bytes.saturating_sub(constant_bytes);
+            let far_over_budget = edge_state.lowest_miss.is_some_and(|(_, miss_bytes)| {
+                let miss_img = miss_bytes.saturating_sub(constant_bytes);
+                image_budget == 0 || miss_img > image_budget.saturating_mul(3)
+            });
+            if far_over_budget || edge_state.probes_at_edge >= 2 {
+                return lo.clamp(min_q, max_q) as u8;
+            }
+        }
+        return ((lo + hi) / 2).clamp(min_q, max_q) as u8;
+    }
+
+    // Active two-sided bracket: guarded log-space interpolation with midpoint
+    // fallback if two consecutive updates landed on the same side.
+    if let (Some((q_lo, b_lo)), Some((q_hi, b_hi))) = (edge_state.best_fit, edge_state.lowest_miss)
+    {
+        if edge_state.same_side_streak >= 2
+            || b_hi <= b_lo
+            || target_bytes <= b_lo
+            || target_bytes >= b_hi
+        {
+            return ((lo + hi) / 2).clamp(min_q, max_q) as u8;
+        }
+        let img_lo = b_lo.saturating_sub(constant_bytes).max(1);
+        let img_hi = b_hi.saturating_sub(constant_bytes).max(img_lo + 1);
+        let img_target = target_bytes.saturating_sub(constant_bytes).max(1);
+        let pred = interpolate_quality(q_lo, img_lo, q_hi, img_hi, img_target);
+        return pred.clamp(lo, hi).clamp(min_q, max_q) as u8;
+    }
+
+    // Have a fit (e.g. floor fit on a shrunk edge) but no upper miss yet.
+    if edge_state.best_fit.is_some_and(|(_, fit_bytes)| {
+        fit_bytes.saturating_mul(10) <= target_bytes.saturating_mul(6)
+    }) {
+        return hi.clamp(min_q, max_q) as u8;
+    }
+    ((lo + hi) / 2).clamp(min_q, max_q) as u8
+}
+
+/// Quality to probe next under plain bisection: the upper bound on the first
+/// attempt, then the midpoint of the remaining range. Kept as the reference
+/// baseline for unit tests.
+#[cfg(test)]
 fn next_quality(attempts: usize, lo: i32, hi: i32) -> u8 {
     let quality = if attempts == 0 { hi } else { (lo + hi) / 2 };
     quality.clamp(i32::from(MIN_SEARCH_QUALITY), i32::from(MAX_SEARCH_QUALITY)) as u8
@@ -581,39 +882,71 @@ fn original_entry_bytes(entry: &ImageSearchEntry) -> usize {
             .map_or(0, |(_, mask)| mask.content.len())
 }
 
-/// Apply one round of parameters to the document and materialize it through
-/// the sink. Image counters are reset first: a previous over-budget
-/// materialization already counted its images, and stats must reflect the
-/// final parameters. `final_write` controls object renumbering — see
-/// `save_and_build_response_with_renumber`.
-fn materialize_round(
-    document: &mut Document,
-    entries: &mut [ImageSearchEntry],
-    params: RoundParams,
-    context: &MaterializeContext<'_>,
-    stats: &mut CompressionStats,
-    final_write: bool,
-) -> Result<TargetRunOutput, AppError> {
+fn reset_image_stats(stats: &mut CompressionStats) {
     stats.images_recompressed = 0;
     stats.images_skipped = 0;
     stats.images_bilevel_encoded = 0;
     stats.image_skip_notices = 0;
     stats.suppressed_skip_notices = 0;
     stats.notices.clear();
+}
 
-    for entry in entries.iter_mut() {
-        materialize_image_entry(document, entry, params, &context.search, stats)?;
-    }
+/// Verify the exact serialized PDF byte size of a candidate round without
+/// allocating a backing `Vec<u8>` or re-encoding any images. `entries` stay
+/// intact so the search can continue if the round misses or gets superseded.
+fn verify_round_bytes(
+    document: &mut Document,
+    entries: &mut [ImageSearchEntry],
+    optimizations: &HashMap<ObjectId, ImageOptimization>,
+    params: RoundParams,
+    context: &MaterializeContext<'_>,
+    stats: &mut CompressionStats,
+) -> Result<u64, AppError> {
+    reset_image_stats(stats);
+    entries.sort_unstable_by_key(|entry| entry.object_id);
+    apply_optimizations_for_verification(document, entries, optimizations, stats);
 
-    let final_settings = CompressionSettings {
+    let round_settings = CompressionSettings {
         image_quality: params.quality,
         max_image_size_px: params.edge,
+        max_image_size_percent: None,
+        ..context.settings.clone()
+    };
+    let response = super::compressor::count_serialized_and_build_response(
+        document,
+        context.original_size_bytes,
+        context.started_at,
+        &round_settings,
+        stats,
+        false,
+    )?;
+    ensure_not_cancelled(context.cancel_flag, context.task_id)?;
+    Ok(response.compressed_size_bytes as u64)
+}
+
+/// Final zero-reencode commit: moves the winning compressed streams into
+/// `document.objects` by value, drops all cached bitmaps, and runs a single
+/// `save_modern` with unified `renumber_objects = true` for both File and
+/// Bytes sinks.
+fn commit_final_round(
+    document: &mut Document,
+    entries: Vec<ImageSearchEntry>,
+    winner: SavedRound,
+    context: &MaterializeContext<'_>,
+    stats: &mut CompressionStats,
+) -> Result<TargetRunOutput, AppError> {
+    reset_image_stats(stats);
+    commit_winning_optimizations(document, entries, winner.optimizations, stats);
+
+    let final_settings = CompressionSettings {
+        image_quality: winner.params.quality,
+        max_image_size_px: winner.params.edge,
         // The search's rounds are absolute by construction.
         max_image_size_percent: None,
-        ..context.search.settings.clone()
+        ..context.settings.clone()
     };
     match context.sink {
-        TargetSink::File { output_path } if final_write => {
+        TargetSink::File { output_path } => {
             let response = super::compressor::save_and_build_response_with_renumber(
                 document,
                 output_path,
@@ -621,96 +954,129 @@ fn materialize_round(
                 context.started_at,
                 &final_settings,
                 stats,
-                final_write,
-                context.search.cancel_flag,
-                context.search.task_id,
+                true,
+                context.cancel_flag,
+                context.task_id,
             )?;
             Ok(TargetRunOutput {
                 response,
                 bytes: None,
             })
         }
-        TargetSink::Bytes | TargetSink::File { .. } => {
-            // Probe rounds never commit files; only the final round writes.
-            // Serialize in memory: the same measurement the file write
-            // would produce, without a probe file ever touching the disk.
+        TargetSink::Bytes => {
             let (serialized, mut response) = super::compressor::serialize_and_count(
                 document,
                 context.original_size_bytes,
                 context.started_at,
                 &final_settings,
                 stats,
-                final_write,
+                true,
             )?;
-            ensure_not_cancelled(context.search.cancel_flag, context.search.task_id)?;
+            ensure_not_cancelled(context.cancel_flag, context.task_id)?;
             response.output_path = "<stdout>".to_string();
             Ok(TargetRunOutput {
                 response,
-                bytes: matches!(context.sink, TargetSink::Bytes).then_some(serialized),
+                bytes: Some(serialized),
             })
         }
     }
 }
 
-/// Run one probe round across all images, in parallel when the pool sizing
-/// allows it. Returns the total encoded contribution in bytes. Entries travel
-/// through the worker pool and back — each worker owns an entry exclusively,
-/// so no locking is needed for the per-image caches.
-fn run_probe_round(
-    entries: &mut Vec<ImageSearchEntry>,
-    params: RoundParams,
-    context: &SearchContext<'_>,
-) -> Result<usize, AppError> {
-    let count = entries.len().max(1);
-    let max_bitmap_estimate = entries
-        .iter()
-        .map(|entry| estimated_decoded_bitmap_bytes(&entry.stream))
-        .max()
-        .unwrap_or(0);
-    let worker_count = image_worker_count(count, max_bitmap_estimate);
+/// Cross-round probe executor: either a single-thread reusable SIMD resizer or
+/// a persistent worker pool whose threads each keep one reusable SIMD resizer
+/// alive for the whole target-size search.
+enum ProbeExecutor {
+    Serial(fast_image_resize::Resizer),
+    Parallel(
+        PersistentWorkerPool<
+            (ImageSearchEntry, RoundParams),
+            (ImageSearchEntry, Result<usize, AppError>),
+        >,
+    ),
+}
 
-    if entries.len() < 2 || worker_count <= 1 {
-        let mut total = 0usize;
-        for entry in entries.iter_mut() {
-            total += probe_image_at(entry, params, context)?;
+impl ProbeExecutor {
+    fn new(entry_count: usize, worker_count: usize, runtime: Arc<SearchRuntime>) -> Self {
+        if entry_count < 2 || worker_count <= 1 {
+            return Self::Serial(fast_image_resize::Resizer::new());
         }
-        enforce_bitmap_cache_budget(entries);
-        return Ok(total);
+        let cancel = Arc::clone(&runtime.cancel_flag);
+        let pool = PersistentWorkerPool::new(
+            worker_count,
+            worker_count,
+            cancel,
+            fast_image_resize::Resizer::new,
+            move |resizer, (mut entry, params): (ImageSearchEntry, RoundParams)| {
+                let contribution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    probe_image_at(&mut entry, params, &runtime, resizer)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(AppError::PdfBuild(
+                        "a target-size probe task panicked (hostile input or a bug)".into(),
+                    ))
+                });
+                (entry, contribution)
+            },
+        );
+        Self::Parallel(pool)
     }
 
-    let queue = std::mem::take(entries);
-    let mut total = 0usize;
-    let mut collected = Vec::new();
+    fn run_round(
+        &mut self,
+        entries: &mut Vec<ImageSearchEntry>,
+        params: RoundParams,
+        runtime: &SearchRuntime,
+    ) -> Result<(usize, HashMap<ObjectId, ImageOptimization>), AppError> {
+        // Schedule largest images first so heavy tasks start immediately and
+        // claim the global bitmap cache budget ahead of tiny icons.
+        entries.sort_unstable_by_key(|entry| {
+            (
+                std::cmp::Reverse(entry.stream.content.len()),
+                entry.object_id,
+            )
+        });
 
-    run_worker_pool(
-        queue,
-        worker_count,
-        worker_count,
-        context.cancel_flag,
-        context.task_id,
-        |mut entry: ImageSearchEntry| {
-            // A panicked probe aborts the search (its entry still travels
-            // back so the stream is not lost), but must not kill the process.
-            let contribution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                probe_image_at(&mut entry, params, context)
-            }))
-            .unwrap_or_else(|_| {
-                Err(AppError::PdfBuild(
-                    "a target-size probe task panicked (hostile input or a bug)".into(),
-                ))
-            });
-            (entry, contribution)
-        },
-        |(entry, contribution)| {
-            total += contribution?;
-            collected.push(entry);
-            Ok(())
-        },
-    )?;
+        let mut total = 0usize;
+        match self {
+            Self::Serial(resizer) => {
+                for entry in entries.iter_mut() {
+                    total += probe_image_at(entry, params, runtime, resizer)?;
+                }
+            }
+            Self::Parallel(pool) => {
+                let queue: Vec<(ImageSearchEntry, RoundParams)> = std::mem::take(entries)
+                    .into_iter()
+                    .map(|entry| (entry, params))
+                    .collect();
+                let mut collected = Vec::with_capacity(queue.len());
+                pool.run_batch(
+                    queue,
+                    &runtime.cancel_flag,
+                    &runtime.task_id,
+                    |(entry, contribution)| {
+                        total += contribution?;
+                        collected.push(entry);
+                        Ok(())
+                    },
+                )?;
+                *entries = collected;
+            }
+        }
 
-    enforce_bitmap_cache_budget(&mut collected);
-    *entries = collected;
-    Ok(total)
+        enforce_bitmap_cache_budget(
+            entries,
+            runtime.cache_budget_bytes,
+            &runtime.retained_cache_bytes,
+        );
+
+        let mut optimizations = HashMap::with_capacity(entries.len());
+        for entry in entries.iter_mut() {
+            if let Some(opt) = entry.take_last_optimization(params) {
+                optimizations.insert(entry.object_id, opt);
+            }
+        }
+        Ok((total, optimizations))
+    }
 }
 
 /// Prepend the target-met / best-effort notice to the response.
@@ -830,5 +1196,113 @@ mod tests {
             "edge must shrink once the quality range fails"
         );
         assert!(edge >= MIN_SEARCH_EDGE);
+    }
+
+    #[test]
+    fn fast_floor_check_shrinks_infeasible_edge_after_two_probes() {
+        // An edge whose Q100 is 5× the budget and Q15 still misses must
+        // collapse after probing Q100 and Q15 (2 probes, not 7 bisections).
+        let target = 100_000u64;
+        let constant = 5_000u64;
+        let mut lo = i32::from(MIN_SEARCH_QUALITY);
+        let mut hi = i32::from(MAX_SEARCH_QUALITY);
+        let mut state = EdgeSearchState::default();
+
+        // Attempt 0: Q100 misses badly (500 KB > 3× budget).
+        let q0 = choose_next_quality(0, lo, hi, target, constant, 1600, &state, None);
+        assert_eq!(q0, MAX_SEARCH_QUALITY);
+        state.record(q0, 500_000, false);
+        (lo, hi) = update_quality_range(lo, hi, i32::from(q0), false);
+
+        // Attempt 1: jumps straight to MIN_SEARCH_QUALITY (15).
+        let q1 = choose_next_quality(1, lo, hi, target, constant, 1600, &state, None);
+        assert_eq!(q1, MIN_SEARCH_QUALITY);
+        state.record(q1, 140_000, false);
+        (lo, hi) = update_quality_range(lo, hi, i32::from(q1), false);
+        assert!(
+            lo > hi,
+            "infeasible edge must collapse immediately after Q15 miss"
+        );
+    }
+
+    #[test]
+    fn guarded_interpolation_converges_to_exact_optimum_fast() {
+        // Convex JPEG-like curve: image bytes ~ (0.08 + 0.92 * (q/100)^2.5) * 1 MB.
+        let constant = 5_000u64;
+        let size_at = |q: u8, edge: u16| -> u64 {
+            let area = (f64::from(edge) / 1600.0).powi(2);
+            let q_factor = 0.08 + 0.92 * (f64::from(q) / 100.0).powf(2.5);
+            constant + (1_000_000.0 * area * q_factor).round() as u64
+        };
+        let target = 200_000u64;
+        let expected_best = (MIN_SEARCH_QUALITY..=MAX_SEARCH_QUALITY)
+            .rev()
+            .find(|&q| size_at(q, 1600) <= target)
+            .unwrap();
+
+        let mut lo = i32::from(MIN_SEARCH_QUALITY);
+        let mut hi = i32::from(MAX_SEARCH_QUALITY);
+        let mut state = EdgeSearchState::default();
+        let mut best_q = None;
+        let mut attempts = 0usize;
+        while attempts < MAX_ATTEMPTS && lo <= hi {
+            let q = choose_next_quality(attempts, lo, hi, target, constant, 1600, &state, None);
+            attempts += 1;
+            let est = size_at(q, 1600);
+            let fits = est <= target;
+            if fits {
+                best_q = Some(q);
+            }
+            state.record(q, est, fits);
+            (lo, hi) = update_quality_range(lo, hi, i32::from(q), fits);
+        }
+        assert_eq!(best_q, Some(expected_best));
+        assert!(
+            attempts <= 6,
+            "guarded interpolation should converge in <= 6 probes, took {attempts}"
+        );
+    }
+
+    #[test]
+    fn cross_edge_area_ratio_probes_floor_first_when_still_infeasible() {
+        // Previous edge 1600 had 400 KB at Q15; shrinking to 1200 scales area
+        // by (1200/1600)^2 = 0.5625 → ~225 KB, still far above a 100 KB target.
+        let prev = PrevEdgeSample {
+            edge: 1600,
+            floor_image_bytes: 400_000,
+            top_image_bytes: Some(1_000_000),
+        };
+        let state = EdgeSearchState::default();
+        let q = choose_next_quality(
+            2,
+            i32::from(MIN_SEARCH_QUALITY),
+            i32::from(MAX_SEARCH_QUALITY),
+            100_000,
+            5_000,
+            1200,
+            &state,
+            Some(prev),
+        );
+        assert_eq!(
+            q, MIN_SEARCH_QUALITY,
+            "shrunk edge predicted over budget at Q15 must probe Q15 first"
+        );
+    }
+
+    #[test]
+    fn counting_writer_baseline_matches_vec_serialization() {
+        let bytes = crate::testutil::jpeg_page_pdf_bytes(320, 240, 85);
+        let mut doc_a = Document::load_mem(&bytes).unwrap();
+        let mut doc_b = doc_a.clone();
+        doc_a.prune_objects();
+        doc_b.prune_objects();
+
+        let mut vec_out = Vec::new();
+        doc_a.save_modern(&mut vec_out).unwrap();
+
+        let mut counter = CountingWriter::sink();
+        doc_b.save_modern(&mut counter).unwrap();
+
+        assert_eq!(counter.bytes_written(), vec_out.len() as u64);
     }
 }

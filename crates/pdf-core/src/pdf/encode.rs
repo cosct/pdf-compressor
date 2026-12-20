@@ -86,32 +86,89 @@ const DETAIL_HIGH_SCORE: f32 = 25.0;
 /// pass cheap on large planes while staying deterministic.
 const DETAIL_SAMPLE_STRIDE: u32 = 4;
 
+/// Exact integer sRGB→luma formula matching `image::Rgb::to_luma`
+/// (`SRGB_LUMA = [2126, 7152, 722]`, divisor `10_000`).
+#[inline]
+fn rgb_to_luma_i32(r: u8, g: u8, b: u8) -> i32 {
+    ((2126u32 * u32::from(r) + 7152u32 * u32::from(g) + 722u32 * u32::from(b)) / 10_000) as i32
+}
+
 /// Mean absolute luma gradient over a strided sample of the plane. A cheap,
 /// deterministic proxy for JPEG "detail": flat scans score near zero,
 /// noisy photographs score high.
 fn plane_detail_score(plane: &DynamicImage) -> f32 {
     use image::Pixel as _;
 
-    let luma_at = |x: u32, y: u32| -> u32 { u32::from(plane.get_pixel(x, y).to_luma().0[0]) };
-
     let (width, height) = plane.dimensions();
     if width < 2 || height < 2 {
         return 0.0;
     }
 
+    let max_y = (height - 1) as usize;
+    let max_x = (width - 1) as usize;
+    let step = DETAIL_SAMPLE_STRIDE as usize;
     let mut total: u32 = 0;
     let mut count: u32 = 0;
-    let mut y = 0;
-    while y < height - 1 {
-        let mut x = 0;
-        while x < width - 1 {
-            let here = luma_at(x, y);
-            total += (here as i32 - luma_at(x + 1, y) as i32).unsigned_abs();
-            total += (here as i32 - luma_at(x, y + 1) as i32).unsigned_abs();
-            count += 2;
-            x += DETAIL_SAMPLE_STRIDE;
+
+    match plane {
+        DynamicImage::ImageRgb8(rgb) => {
+            let raw = rgb.as_raw();
+            let row_stride = width as usize * 3;
+            let mut y = 0usize;
+            while y < max_y {
+                let row = y * row_stride;
+                let next_row = row + row_stride;
+                let mut x = 0usize;
+                while x < max_x {
+                    let i = row + x * 3;
+                    let here = rgb_to_luma_i32(raw[i], raw[i + 1], raw[i + 2]);
+                    let right = rgb_to_luma_i32(raw[i + 3], raw[i + 4], raw[i + 5]);
+                    let j = next_row + x * 3;
+                    let down = rgb_to_luma_i32(raw[j], raw[j + 1], raw[j + 2]);
+                    total += (here - right).unsigned_abs();
+                    total += (here - down).unsigned_abs();
+                    count += 2;
+                    x += step;
+                }
+                y += step;
+            }
         }
-        y += DETAIL_SAMPLE_STRIDE;
+        DynamicImage::ImageLuma8(gray) => {
+            let raw = gray.as_raw();
+            let row_stride = width as usize;
+            let mut y = 0usize;
+            while y < max_y {
+                let row = y * row_stride;
+                let next_row = row + row_stride;
+                let mut x = 0usize;
+                while x < max_x {
+                    let here = i32::from(raw[row + x]);
+                    let right = i32::from(raw[row + x + 1]);
+                    let down = i32::from(raw[next_row + x]);
+                    total += (here - right).unsigned_abs();
+                    total += (here - down).unsigned_abs();
+                    count += 2;
+                    x += step;
+                }
+                y += step;
+            }
+        }
+        _ => {
+            let luma_at =
+                |x: u32, y: u32| -> i32 { i32::from(plane.get_pixel(x, y).to_luma().0[0]) };
+            let mut y = 0;
+            while y < height - 1 {
+                let mut x = 0;
+                while x < width - 1 {
+                    let here = luma_at(x, y);
+                    total += (here - luma_at(x + 1, y)).unsigned_abs();
+                    total += (here - luma_at(x, y + 1)).unsigned_abs();
+                    count += 2;
+                    x += DETAIL_SAMPLE_STRIDE;
+                }
+                y += DETAIL_SAMPLE_STRIDE;
+            }
+        }
     }
 
     if count == 0 {
@@ -121,12 +178,8 @@ fn plane_detail_score(plane: &DynamicImage) -> f32 {
     }
 }
 
-/// Effective per-image quality for one target-size search round: detail-rich
-/// planes get a boost, flat planes a penalty, so the round's byte budget is
-/// spent where artifacts are visible. A pure function of the (deterministic)
-/// post-resize plane, so probe estimates and materialized bytes stay in sync.
-fn search_round_quality(base_quality: u8, plane: &DynamicImage) -> u8 {
-    let score = plane_detail_score(plane);
+/// Map a precomputed detail score to the effective per-image quality.
+fn quality_for_detail_score(base_quality: u8, score: f32) -> u8 {
     let offset = if score < DETAIL_LOW_SCORE {
         DETAIL_LOW_QUALITY_OFFSET
     } else if score > DETAIL_HIGH_SCORE {
@@ -135,6 +188,35 @@ fn search_round_quality(base_quality: u8, plane: &DynamicImage) -> u8 {
         0
     };
     (i16::from(base_quality) + offset).clamp(10, 100) as u8
+}
+
+/// Effective per-image quality for one target-size search round: detail-rich
+/// planes get a boost, flat planes a penalty, so the round's byte budget is
+/// spent where artifacts are visible. A pure function of the (deterministic)
+/// post-resize plane, so probe estimates and materialized encodings stay in sync.
+#[cfg(test)]
+fn search_round_quality(base_quality: u8, plane: &DynamicImage) -> u8 {
+    quality_for_detail_score(base_quality, plane_detail_score(plane))
+}
+
+/// Cached variant of [`search_round_quality`]: memoizes `plane_detail_score`
+/// by `(width, height)` inside `cache` so quality-only rounds skip rescanning
+/// the decoded pixels.
+fn search_round_quality_cached(
+    base_quality: u8,
+    plane: &DynamicImage,
+    cache: &mut ImageSearchCache,
+) -> u8 {
+    let dims = (plane.width(), plane.height());
+    let score = match cache.detail_score {
+        Some((cached_dims, score)) if cached_dims == dims => score,
+        _ => {
+            let score = plane_detail_score(plane);
+            cache.detail_score = Some((dims, score));
+            score
+        }
+    };
+    quality_for_detail_score(base_quality, score)
 }
 
 /// For small JPEG images that are already at or below the target edge, skip
@@ -212,6 +294,9 @@ pub(super) struct ImageSearchCache {
     /// already-resized plane — re-classifying it would let antialiasing
     /// midtones flip dense bilevel scans to the JPEG exit mid-search.
     plane_routes_bilevel: Option<bool>,
+    /// Memoized `plane_detail_score` keyed by post-resize `(width, height)`
+    /// so quality-only search rounds skip rescanning the decoded pixels.
+    detail_score: Option<((u32, u32), f32)>,
 }
 
 impl ImageSearchCache {
@@ -269,21 +354,22 @@ impl ImageSearchCache {
     }
 }
 
+/// Single-pass codec summary for the analyzer: `(is_jpeg, codec_supported, is_bilevel_input)`.
+/// Avoids calling `stream_filter_info` twice per image stream.
+pub(crate) fn image_stream_codec_info(stream: &Stream) -> (bool, bool, bool) {
+    let info = stream_filter_info(stream);
+    (
+        info.has_jpeg,
+        !info.has_unsupported_filter,
+        info.has_ccitt || info.has_jbig2,
+    )
+}
+
 /// Codec classification of an image stream: `(is_jpeg, codec_supported)`.
-/// Shared with the analyzer so the savings estimate can mirror what the
-/// compressor would actually attempt.
+#[cfg(test)]
 pub(crate) fn image_codec_class(stream: &Stream) -> (bool, bool) {
     let info = stream_filter_info(stream);
     (info.has_jpeg, !info.has_unsupported_filter)
-}
-
-/// Is this stream a CCITT or JBIG2 input? Both decode to guaranteed-bilevel
-/// planes, so under the G4 codec their re-encode is lossless — the shared
-/// skip heuristics exempt them (see `skip_recompression_reason` and the
-/// analyzer's actionable mirror).
-pub(crate) fn stream_is_bilevel_input(stream: &Stream) -> bool {
-    let info = stream_filter_info(stream);
-    info.has_ccitt || info.has_jbig2
 }
 
 /// Would the compressor plausibly re-encode an image with these observed
@@ -357,6 +443,7 @@ pub(super) fn optimize_image_stream(
     mut search_cache: Option<&mut ImageSearchCache>,
     color_space: Option<&ImageColorSpaceInfo>,
     jbig2_globals: Option<&[u8]>,
+    resizer: &mut fast_image_resize::Resizer,
 ) -> Result<ImageOptimization, AppError> {
     ensure_not_cancelled(cancel_flag, task_id)?;
     // --- Skip: stencil image masks and color-key masks stay untouched ---
@@ -421,9 +508,12 @@ pub(super) fn optimize_image_stream(
     let max_edge = u32::from(settings.max_image_size_px);
 
     // --- Fast JPEG header check: read dimensions without full decode ---
-    // This is orders of magnitude faster than `image::load_from_memory`.
-    if filter_info.has_jpeg {
-        if let Some((w, h)) = jpeg_dimensions_from_header(&stream.content) {
+    // This is orders of magnitude faster than `image::load_from_memory`, and
+    // the parsed SOF dimensions are forwarded to `decode_jpeg_stream` so each
+    // JPEG header is scanned at most once.
+    let jpeg_sof_dims = if filter_info.has_jpeg {
+        let dims = jpeg_dimensions_from_header(&stream.content);
+        if let Some((w, h)) = dims {
             let longest = w.max(h);
 
             // Already within target AND stream is compact → skip.
@@ -443,7 +533,10 @@ pub(super) fn optimize_image_stream(
                 });
             }
         }
-    }
+        dims
+    } else {
+        None
+    };
 
     // --- Dictionary-based dimension check (catches non-JPEG too) ---
     if let Some(edge) = longest_edge(stream) {
@@ -538,7 +631,7 @@ pub(super) fn optimize_image_stream(
                 return Ok(ImageOptimization::Skipped { reason });
             }
             let decoded = if filter_info.has_jpeg {
-                decode_jpeg_stream(stream, color_space, cmyk_decodes.as_deref())
+                decode_jpeg_stream(stream, color_space, cmyk_decodes.as_deref(), jpeg_sof_dims)
             } else if filter_info.has_ccitt {
                 #[cfg(feature = "ccitt")]
                 {
@@ -635,7 +728,7 @@ pub(super) fn optimize_image_stream(
 
     // --- Resize if needed (two-pass for large images) ---
     ensure_not_cancelled(cancel_flag, task_id)?;
-    plane = resize_if_needed_fast(plane, settings.max_image_size_px);
+    plane = resize_if_needed_fast(plane, settings.max_image_size_px, resizer);
 
     let color_space_name = if plane.color().has_color() {
         "DeviceRGB"
@@ -645,7 +738,12 @@ pub(super) fn optimize_image_stream(
 
     // --- Decode + resize the alpha plane to match the color plane ---
     let new_smask = if has_smask {
-        match smask_stream_for_round(smask, &mut search_cache, (plane.width(), plane.height())) {
+        match smask_stream_for_round(
+            smask,
+            &mut search_cache,
+            (plane.width(), plane.height()),
+            resizer,
+        ) {
             Some(smask_stream) => Some(smask_stream),
             None => {
                 return Ok(ImageOptimization::Skipped {
@@ -657,20 +755,24 @@ pub(super) fn optimize_image_stream(
         None
     };
 
+    // Release resize scratch buffers before JPEG/G4 encoding so each worker's
+    // allocator can immediately reuse those hot pages for DCT coefficient
+    // buffers instead of stacking resize + encode peaks simultaneously.
+    resizer.reset_internal_buffers();
+
     // --- Encode as JPEG (or CCITT G4 for near-bilevel planes) ---
     // Pre-allocate based on conservative compression ratio estimate.
     ensure_not_cancelled(cancel_flag, task_id)?;
     let plane_dimensions = (plane.width(), plane.height());
 
     // Target-size search rounds only: redistribute the round's quality across
-    // images by plane detail (see `search_round_quality`). Outside the search
-    // the user's quality number is applied verbatim. The plane is a
+    // images by plane detail (see `search_round_quality_cached`). Outside the
+    // search the user's quality number is applied verbatim. The plane is a
     // deterministic function of (stream, edge, grayscale), so probe estimates
     // and materialized encodings stay byte-identical.
-    let encode_quality = if search_cache.is_some() {
-        search_round_quality(settings.image_quality, &plane)
-    } else {
-        settings.image_quality
+    let encode_quality = match search_cache.as_deref_mut() {
+        Some(cache) => search_round_quality_cached(settings.image_quality, &plane, cache),
+        None => settings.image_quality,
     };
 
     #[cfg(feature = "ccitt")]
@@ -780,6 +882,7 @@ fn smask_stream_for_round(
     smask: Option<&Stream>,
     cache: &mut Option<&mut ImageSearchCache>,
     dims: (u32, u32),
+    resizer: &mut fast_image_resize::Resizer,
 ) -> Option<Stream> {
     // Quality-only probe rounds re-encode the color plane but reproduce the
     // exact same alpha bytes — memoized by target dimensions.
@@ -792,39 +895,43 @@ fn smask_stream_for_round(
         }
     }
 
-    let cached_gray = cache
-        .as_deref_mut()
-        .and_then(|cache| cache.smask_gray.take());
-    let decoded = match cached_gray {
-        Some(cached) => cached,
+    let resized = match cache.as_deref_mut() {
+        Some(cache) => {
+            // Borrow `smask_gray` in place so edge-shrink rounds reuse the
+            // decoded alpha plane instead of re-decoding it each time.
+            let decoded = cache
+                .smask_gray
+                .get_or_insert_with(|| smask.and_then(decode_smask_gray))
+                .as_ref()?;
+            resize_smask_ref_to(decoded, dims.0, dims.1, resizer)
+        }
         None => {
-            let decoded = smask.and_then(decode_smask_gray);
-            if let Some(cache) = cache.as_deref_mut() {
-                cache.smask_gray = Some(decoded.clone());
-            }
-            decoded
+            let decoded = smask.and_then(decode_smask_gray)?;
+            resize_smask_to(decoded, dims.0, dims.1, resizer)
         }
     };
-    let resized = resize_smask_to(decoded?, dims.0, dims.1);
-    let stream = build_smask_stream(&resized);
+    let stream = build_smask_stream(resized);
     if let Some(cache) = cache.as_deref_mut() {
         cache.smask_product = Some((dims, stream.clone()));
     }
     Some(stream)
 }
 
-/// Wrap a resized alpha plane as a flate-compressed DeviceGray image stream.
-fn build_smask_stream(alpha: &image::GrayImage) -> Stream {
+/// Wrap a resized alpha plane as a flate-compressed DeviceGray image stream,
+/// consuming its buffer without cloning.
+fn build_smask_stream(alpha: image::GrayImage) -> Stream {
+    let width = i64::from(alpha.width());
+    let height = i64::from(alpha.height());
     let mut soft_mask = Stream::new(
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Image",
-            "Width" => i64::from(alpha.width()),
-            "Height" => i64::from(alpha.height()),
+            "Width" => width,
+            "Height" => height,
             "ColorSpace" => "DeviceGray",
             "BitsPerComponent" => 8,
         },
-        alpha.as_raw().clone(),
+        alpha.into_raw(),
     );
     let _ = soft_mask.compress();
     soft_mask
@@ -929,19 +1036,40 @@ fn decode_smask_gray(smask: &Stream) -> Option<image::GrayImage> {
     image::GrayImage::from_raw(width, height, data)
 }
 
-/// Resize the alpha plane to exactly match the color plane dimensions.
-fn resize_smask_to(alpha: image::GrayImage, width: u32, height: u32) -> image::GrayImage {
-    let dynamic = DynamicImage::ImageLuma8(alpha);
-    let resized = if dynamic.width() == width && dynamic.height() == height {
-        dynamic
-    } else {
-        dynamic.resize_exact(width, height, FilterType::CatmullRom)
-    };
-
-    match resized {
-        DynamicImage::ImageLuma8(gray) => gray,
-        other => other.to_luma8(),
+/// Resize an owned alpha plane to exactly match the color plane dimensions,
+/// using SIMD `fast_image_resize` when dimensions differ.
+fn resize_smask_to(
+    alpha: image::GrayImage,
+    width: u32,
+    height: u32,
+    resizer: &mut fast_image_resize::Resizer,
+) -> image::GrayImage {
+    if alpha.width() == width && alpha.height() == height {
+        return alpha;
     }
+    resize_smask_ref_to(&alpha, width, height, resizer)
+}
+
+/// Resize a borrowed alpha plane to `(width, height)` via SIMD CatmullRom
+/// (falling back to the scalar `image` crate on error).
+fn resize_smask_ref_to(
+    alpha: &image::GrayImage,
+    width: u32,
+    height: u32,
+    resizer: &mut fast_image_resize::Resizer,
+) -> image::GrayImage {
+    use fast_image_resize as simd;
+
+    if alpha.width() == width && alpha.height() == height {
+        return alpha.clone();
+    }
+    let mut destination = image::GrayImage::new(width, height);
+    let options = simd::ResizeOptions::new()
+        .resize_alg(simd::ResizeAlg::Convolution(simd::FilterType::CatmullRom));
+    if resizer.resize(alpha, &mut destination, &options).is_ok() {
+        return destination;
+    }
+    image::imageops::resize(alpha, width, height, FilterType::CatmullRom)
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,7 +1221,11 @@ fn raw_recompression_skip_reason(
 ///
 /// `CatmullRom` (bicubic) is ~2× faster than `Lanczos3` with nearly
 /// indistinguishable quality for JPEG-bound output.
-fn resize_if_needed_fast(image: DynamicImage, max_edge: u16) -> DynamicImage {
+fn resize_if_needed_fast(
+    image: DynamicImage,
+    max_edge: u16,
+    resizer: &mut fast_image_resize::Resizer,
+) -> DynamicImage {
     let (width, height) = image.dimensions();
     let longest = width.max(height);
     let max_edge_u32 = u32::from(max_edge);
@@ -1110,7 +1242,7 @@ fn resize_if_needed_fast(image: DynamicImage, max_edge: u16) -> DynamicImage {
 
     // SIMD path with the fast_image_resize crate; falls through on any
     // unsupported layout or internal error.
-    if let Some(resized) = try_simd_resize(&image, target_w, target_h) {
+    if let Some(resized) = try_simd_resize(&image, target_w, target_h, resizer) {
         return resized;
     }
 
@@ -1136,7 +1268,12 @@ fn resize_if_needed_fast(image: DynamicImage, max_edge: u16) -> DynamicImage {
 /// Returns `None` when the layout is unsupported (the caller falls back to
 /// the scalar `image` crate path). `fast_image_resize` picks the best CPU
 /// instruction set at runtime and degrades gracefully.
-fn try_simd_resize(image: &DynamicImage, target_w: u32, target_h: u32) -> Option<DynamicImage> {
+fn try_simd_resize(
+    image: &DynamicImage,
+    target_w: u32,
+    target_h: u32,
+    resizer: &mut fast_image_resize::Resizer,
+) -> Option<DynamicImage> {
     use fast_image_resize as simd;
 
     let mut destination = match image {
@@ -1149,7 +1286,6 @@ fn try_simd_resize(image: &DynamicImage, target_w: u32, target_h: u32) -> Option
 
     let options = simd::ResizeOptions::new()
         .resize_alg(simd::ResizeAlg::Convolution(simd::FilterType::CatmullRom));
-    let mut resizer = simd::Resizer::new();
     resizer
         .resize(image, &mut destination, &options)
         .ok()
@@ -1323,6 +1459,7 @@ fn decode_jpeg_stream(
     stream: &Stream,
     color_space: Option<&ImageColorSpaceInfo>,
     cmyk_decodes: Option<&[super::colorspace::ChannelDecode]>,
+    sof_dims: Option<(u32, u32)>,
 ) -> Result<DynamicImage, String> {
     // Trust-chain gate, mirroring the JPX/JBIG2 consistency checks: the
     // worker-pool memory budget schedules on the dictionary's /Width//Height
@@ -1331,7 +1468,6 @@ fn decode_jpeg_stream(
     // rebuilt stream would silently change the rendered geometry. Reject the
     // combination before any decoder runs.
     let dict_dims = declared_image_dims(stream);
-    let sof_dims = jpeg_dimensions_from_header(&stream.content);
     if let (Some((dict_w, dict_h)), Some((sof_w, sof_h))) = (dict_dims, sof_dims) {
         if (dict_w, dict_h) != (sof_w, sof_h) {
             return Err("JPEG codestream dimensions do not match the stream dictionary".into());
@@ -1457,8 +1593,9 @@ fn encode_dynamic_image_as_jpeg(
         ));
     }
 
-    // At least 32 KB to avoid re-allocation on small images.
-    let capacity = expected_capacity.max(32 * 1024);
+    // Cap initial capacity so high-compression scans do not over-allocate
+    // multi-megabyte buffers that then need an extra realloc/memcpy to trim.
+    let capacity = expected_capacity.clamp(32 * 1024, 512 * 1024);
     let mut output = Vec::with_capacity(capacity);
     let mut encoder = jpeg_encoder::Encoder::new(&mut output, quality);
     encoder.set_progressive(true);
@@ -1841,25 +1978,41 @@ fn encode_gray_as_ccitt_g4(plane: &image::GrayImage) -> Vec<u8> {
     writer.finish()
 }
 
+/// Count midtone pixels in 4096-byte chunks and bail out as soon as the
+/// continuous-tone threshold is crossed, avoiding full-plane scans on photos.
+#[cfg(feature = "ccitt")]
+fn gray_is_near_bilevel(gray: &image::GrayImage) -> bool {
+    let raw = gray.as_raw();
+    let max_midtones = (raw.len() as f64 * NEAR_BILEVEL_MIDTONE_FRACTION) as usize;
+    const LOW: u8 = BILEVEL_EXTREME_BAND;
+    const HIGH: u8 = 255 - BILEVEL_EXTREME_BAND;
+    let mut midtones = 0usize;
+    for chunk in raw.chunks(4096) {
+        for &luma in chunk {
+            if luma > LOW && luma < HIGH {
+                midtones += 1;
+            }
+        }
+        if midtones > max_midtones {
+            return false;
+        }
+    }
+    true
+}
+
 /// Is this plane effectively black-and-white (a text/line-art scan)? Counts
 /// midtone pixels on the luma channel against a small fraction of the total.
 #[cfg(feature = "ccitt")]
 fn plane_is_near_bilevel(plane: &DynamicImage) -> bool {
-    let count_midtones = |luma: &image::GrayImage| {
-        luma.pixels()
-            .filter(|p| p[0] > BILEVEL_EXTREME_BAND && p[0] < 255 - BILEVEL_EXTREME_BAND)
-            .count()
-    };
     // The `other` arm is only reachable when the caller skipped the
     // pre-resize luma conversion; compute luma on the fly for the check.
-    let (total, midtones) = match plane {
-        DynamicImage::ImageLuma8(gray) => (gray.len(), count_midtones(gray)),
+    match plane {
+        DynamicImage::ImageLuma8(gray) => gray_is_near_bilevel(gray),
         other => {
             let luma = other.to_luma8();
-            (luma.len(), count_midtones(&luma))
+            gray_is_near_bilevel(&luma)
         }
-    };
-    (midtones as f64) <= (total as f64) * NEAR_BILEVEL_MIDTONE_FRACTION
+    }
 }
 
 /// G4 bytes for one probe round, memoized by target dimensions in the search
@@ -1952,31 +2105,9 @@ struct StreamFilterInfo {
 }
 
 fn stream_filter_info(stream: &Stream) -> StreamFilterInfo {
-    let mut names: Vec<Vec<u8>> = Vec::new();
-    // A /Filter that is neither a Name nor an array of Names is malformed.
-    // lopdf's decoders fall back to treating it as "no filter", which would
-    // feed still-compressed bytes to the pixel decoders as raw samples and
-    // produce a "successfully" rebuilt garbage image — reject instead.
-    let mut malformed_filter = false;
-    match stream.dict.get(b"Filter") {
-        Ok(Object::Name(name)) => names.push(name.clone()),
-        Ok(Object::Array(items)) => {
-            for item in items {
-                if let Object::Name(name) = item {
-                    names.push(name.clone());
-                } else {
-                    malformed_filter = true;
-                }
-            }
-        }
-        Ok(_) => malformed_filter = true,
-        Err(_) => {}
-    }
-
-    let mut info = StreamFilterInfo::default();
-    info.has_unsupported_filter |= malformed_filter;
-    for name in &names {
-        match name.as_slice() {
+    fn inspect_name(name: &[u8], info: &mut StreamFilterInfo, filter_count: &mut usize) {
+        *filter_count += 1;
+        match name {
             b"DCTDecode" => info.has_jpeg = true,
             b"CCITTFaxDecode" => info.has_ccitt = true,
             b"JPXDecode" => info.has_jpx = true,
@@ -1986,13 +2117,36 @@ fn stream_filter_info(stream: &Stream) -> StreamFilterInfo {
         }
     }
 
+    let mut info = StreamFilterInfo::default();
+    let mut filter_count = 0usize;
+
+    // A /Filter that is neither a Name nor an array of Names is malformed.
+    // lopdf's decoders fall back to treating it as "no filter", which would
+    // feed still-compressed bytes to the pixel decoders as raw samples and
+    // produce a "successfully" rebuilt garbage image — reject instead.
+    match stream.dict.get(b"Filter") {
+        Ok(Object::Name(name)) => inspect_name(name.as_slice(), &mut info, &mut filter_count),
+        Ok(Object::Array(items)) => {
+            for item in items {
+                if let Object::Name(name) = item {
+                    inspect_name(name.as_slice(), &mut info, &mut filter_count);
+                } else {
+                    info.has_unsupported_filter = true;
+                }
+            }
+        }
+        Ok(_) => info.has_unsupported_filter = true,
+        Err(_) => {}
+    }
+
     // CCITT input is decodable in the pure G4 shape and the one-dimensional
     // G3 shapes (see `ccitt_input_shape`): the filter chain must be exactly
     // one CCITTFaxDecode (no flate pre-compression). Everything else — G3
     // two-dimensional coding, aligned EOL rows, flate mixes — stays
     // unsupported.
     #[cfg(feature = "ccitt")]
-    let ccitt_decodable = info.has_ccitt && names.len() == 1 && ccitt_input_shape(stream).is_some();
+    let ccitt_decodable =
+        info.has_ccitt && filter_count == 1 && ccitt_input_shape(stream).is_some();
     #[cfg(not(feature = "ccitt"))]
     let ccitt_decodable = false;
     if info.has_ccitt && !ccitt_decodable {
@@ -2005,7 +2159,7 @@ fn stream_filter_info(stream: &Stream) -> StreamFilterInfo {
     // JPX stream stays unsupported, keeping the default build pure Rust.
     #[cfg(feature = "jpx")]
     let jpx_decodable =
-        info.has_jpx && names.len() == 1 && super::jpx::jpx_input_shape(stream).is_some();
+        info.has_jpx && filter_count == 1 && super::jpx::jpx_input_shape(stream).is_some();
     #[cfg(not(feature = "jpx"))]
     let jpx_decodable = false;
     if info.has_jpx && !jpx_decodable {
@@ -2017,7 +2171,7 @@ fn stream_filter_info(stream: &Stream) -> StreamFilterInfo {
     // `/JBIG2Globals` context is resolved document-side; everything here is
     // stream-local like the other gates.
     let jbig2_decodable =
-        info.has_jbig2 && names.len() == 1 && super::jbig2::jbig2_input_shape(stream).is_some();
+        info.has_jbig2 && filter_count == 1 && super::jbig2::jbig2_input_shape(stream).is_some();
     if info.has_jbig2 && !jbig2_decodable {
         info.has_unsupported_filter = true;
     }
@@ -2216,7 +2370,8 @@ mod tests {
             },
             jpeg,
         );
-        let error = decode_jpeg_stream(&stream, None, None).expect_err("mismatch");
+        let sof_dims = jpeg_dimensions_from_header(&stream.content);
+        let error = decode_jpeg_stream(&stream, None, None, sof_dims).expect_err("mismatch");
         assert!(error.contains("do not match"));
     }
 
@@ -2233,7 +2388,8 @@ mod tests {
             },
             jpeg,
         );
-        let error = decode_jpeg_stream(&stream, None, None).expect_err("over budget");
+        let sof_dims = jpeg_dimensions_from_header(&stream.content);
+        let error = decode_jpeg_stream(&stream, None, None, sof_dims).expect_err("over budget");
         assert!(error.contains("budget"));
     }
 
@@ -2279,23 +2435,26 @@ mod tests {
 
     #[test]
     fn resize_skips_images_within_tolerance() {
+        let mut resizer = fast_image_resize::Resizer::new();
         let image = DynamicImage::ImageRgb8(image::RgbImage::new(1000, 500));
-        let resized = resize_if_needed_fast(image, 1000);
+        let resized = resize_if_needed_fast(image, 1000, &mut resizer);
         // 1000 <= 1000 * 1.08 tolerance → returned untouched.
         assert_eq!(resized.dimensions(), (1000, 500));
     }
 
     #[test]
     fn resize_downscales_longest_edge_to_target() {
+        let mut resizer = fast_image_resize::Resizer::new();
         let image = DynamicImage::ImageRgb8(image::RgbImage::new(2000, 1000));
-        let resized = resize_if_needed_fast(image, 1000);
+        let resized = resize_if_needed_fast(image, 1000, &mut resizer);
         assert_eq!(resized.dimensions(), (1000, 500));
     }
 
     #[test]
     fn resize_never_produces_empty_images() {
+        let mut resizer = fast_image_resize::Resizer::new();
         let image = DynamicImage::ImageRgb8(image::RgbImage::new(3, 2));
-        let resized = resize_if_needed_fast(image, 8000);
+        let resized = resize_if_needed_fast(image, 8000, &mut resizer);
         // Already within tolerance of the (huge) target — unchanged.
         assert_eq!(resized.dimensions(), (3, 2));
     }
@@ -2539,6 +2698,62 @@ mod tests {
             corner > 200 && bar < 60,
             "engine G4 must render white bg + black bar"
         );
+    }
+
+    #[test]
+    fn smask_cache_retains_decoded_gray_plane_across_dimension_changes() {
+        let smask = gray_image_stream(64, 48, vec![180u8; 64 * 48]);
+        let mut cache = ImageSearchCache::default();
+        let mut resizer = fast_image_resize::Resizer::new();
+
+        {
+            let mut opt_cache = Some(&mut cache);
+            let first =
+                smask_stream_for_round(Some(&smask), &mut opt_cache, (32, 24), &mut resizer)
+                    .expect("first round builds smask");
+            assert_eq!(optional_integer(&first, b"Width"), Some(32));
+            assert_eq!(optional_integer(&first, b"Height"), Some(24));
+        }
+        assert!(
+            cache.smask_gray.as_ref().is_some_and(Option::is_some),
+            "decoded smask_gray must stay cached after round 1"
+        );
+
+        // Pass `None` as the source stream: the second round at a smaller edge
+        // must still succeed solely from the retained `cache.smask_gray`.
+        {
+            let mut opt_cache = Some(&mut cache);
+            let second = smask_stream_for_round(None, &mut opt_cache, (16, 12), &mut resizer)
+                .expect("edge shrink reuses cached smask_gray without re-decoding");
+            assert_eq!(optional_integer(&second, b"Width"), Some(16));
+            assert_eq!(optional_integer(&second, b"Height"), Some(12));
+        }
+        assert!(cache.smask_gray.as_ref().is_some_and(Option::is_some));
+    }
+
+    #[test]
+    fn direct_rgb_luma_matches_image_crate_and_detail_score_caches_by_dims() {
+        use image::Pixel as _;
+
+        for (r, g, b) in [
+            (0, 0, 0),
+            (255, 255, 255),
+            (123, 45, 210),
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+        ] {
+            let expected = i32::from(image::Rgb([r, g, b]).to_luma().0[0]);
+            assert_eq!(rgb_to_luma_i32(r, g, b), expected);
+        }
+
+        let plane = DynamicImage::ImageRgb8(crate::testutil::fixture_rgb_image(200, 150));
+        let mut cache = ImageSearchCache::default();
+        let q1 = search_round_quality_cached(72, &plane, &mut cache);
+        assert!(cache.detail_score.is_some());
+        let q2 = search_round_quality_cached(72, &plane, &mut cache);
+        assert_eq!(q1, q2);
+        assert_eq!(q1, search_round_quality(72, &plane));
     }
 
     const FIXTURE_SEED_FOR_TESTS: u32 = 0x1234_5678;

@@ -827,8 +827,12 @@ fn run_stdout_compress(rest: &[String], input: &str) -> Result<RunOutput, AppErr
     // Read stdin through a Take bound of the engine's ceiling: an oversized
     // stream is rejected after at most limit+1 bytes instead of being fully
     // buffered first (the same friendly pre-check the file paths get).
-    let mut input_bytes = Vec::new();
-    std::io::stdin()
+    // Pre-allocate exact capacity when stdin is redirected from a regular file,
+    // and shed large doubling-growth slack on pipes before loading the PDF.
+    let stdin = std::io::stdin();
+    let initial_capacity = stdin_regular_file_len(&stdin).unwrap_or(0);
+    let mut input_bytes = Vec::with_capacity(initial_capacity);
+    stdin
         .take(MAX_INPUT_BYTES + 1)
         .read_to_end(&mut input_bytes)
         .map_err(AppError::Io)?;
@@ -862,6 +866,27 @@ fn run_stdout_compress(rest: &[String], input: &str) -> Result<RunOutput, AppErr
     let summary = serde_json::to_string_pretty(&outcome.response).expect("serializable");
     eprintln!("{summary}");
     Ok(RunOutput::PdfBytes(outcome.bytes))
+}
+
+/// If `stdin` is redirected from a regular file, return its bounded byte size
+/// so `read_to_end` can pre-allocate once without doubling-copy spikes.
+#[cfg(unix)]
+fn stdin_regular_file_len(stdin: &std::io::Stdin) -> Option<usize> {
+    use std::os::fd::AsFd as _;
+
+    let cloned = stdin.as_fd().try_clone_to_owned().ok()?;
+    let file = fs::File::from(cloned);
+    let metadata = file.metadata().ok()?;
+    if metadata.is_file() {
+        usize::try_from(metadata.len().min(MAX_INPUT_BYTES + 1)).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn stdin_regular_file_len(_stdin: &std::io::Stdin) -> Option<usize> {
+    None
 }
 
 /// `--password` for the analyze/compress subcommands.

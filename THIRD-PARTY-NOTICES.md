@@ -2,8 +2,26 @@
 
 This project is MIT-licensed (see `LICENSE`). The shipped binaries and the
 repository additionally incorporate the following third-party components.
-License texts for the standard OSS licenses (MIT, Apache-2.0, BSD-3) are not
-reproduced in full here; the short permissive notices are.
+The native packages include the project's MIT license and the complete GPUI
+Apache-2.0 and icon license texts from `packaging/licenses/`. Dependency-specific
+terms remain as stated in each locked crate's manifest and source notices.
+
+## Native desktop interface
+
+- **GPUI 0.3.0 and its platform/rendering crates** — Apache-2.0,
+  Copyright 2022–2025 Zed Industries, Inc. See `LICENSE-APACHE.txt`
+  (in-repo source: `packaging/licenses/LICENSE-APACHE.txt`).
+- **gpui-kit / gpui-component / gpui-base / gpui-kit-assets 1.0.0** —
+  Apache-2.0, Copyright 2024–2026 Longbridge and contributors.
+- **Lucide icons bundled by gpui-kit-assets** — ISC, Copyright 2026 Lucide
+  Icons and Contributors. Some icons derive from Feather — MIT, Copyright
+  2013–present Cole Bemis. Both complete notices are in `LICENSE-LUCIDE.txt`
+  (in-repo source: `packaging/licenses/LICENSE-LUCIDE.txt`).
+- The application uses installed platform fonts. It does not redistribute
+  Segoe UI, PingFang, Microsoft YaHei, or the user's other system fonts.
+- Linux AppImage dependencies must retain their original library notices.
+  GPU drivers and glibc are not application-owned libraries and must not be
+  bundled as replacements for the host system.
 
 ## Compiled into every build
 
@@ -48,11 +66,15 @@ reproduced in full here; the short permissive notices are.
 ## Rust dependencies (workspace `Cargo.lock`)
 
 Dual MIT/Apache-2.0 or MIT unless stated otherwise in each crate's manifest
-(`cargo license` reproduces the full mapping). Notable single-license or
-otherwise interesting entries:
+(`cargo license` reproduces the full mapping). Notable entries:
 
 - `fax`, `hayro-jbig2`, `subsetter`, `jpeg2k`, `lcms2`, `zune-jpeg`,
   `image`, `lopdf` — MIT or MIT/Apache-2.0; see `Cargo.lock`.
+- **MPL-2.0 dependencies** (source available via crates.io / upstream
+  repositories pinned in `Cargo.lock`; unmodified upstream crates):
+  - `option-ext` (via `dirs-next`, included in desktop and CLI builds);
+  - `dwrote` (via `gpui_platform_windows`, included in Windows GUI builds);
+  - `uniffi` 0.32.1 (included in Android FFI builds).
 
 ## Repository test fixtures (not distributed in binaries)
 
@@ -65,6 +87,7 @@ otherwise interesting entries:
 
 ## AUR packaging note
 
-`packaging/archlinux/PKGBUILD*` declare `license=('MIT')` for the project
-code; the notices above apply to the statically linked vendored components
-shipped inside the binaries.
+`packaging/archlinux/PKGBUILD*` declare `license=('MIT' 'Apache-2.0' 'ISC'
+'Zlib' 'BSD' 'custom:IJG')` covering the project code, native GPUI/icon
+notices, and statically linked vendored components shipped inside the
+binaries.

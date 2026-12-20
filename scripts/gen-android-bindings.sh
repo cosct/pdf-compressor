@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Regenerate the UniFFI Kotlin bindings for pdf-core-ffi and refresh the
-# committed copy under android/app/src/main/uniffi/ — the same "generated
-# artifacts live in the repo, freshness gated by diff" discipline as the
-# desktop's frontend/src/lib/bindings.ts.
-# 重新生成 pdf-core-ffi 的 UniFFI Kotlin 绑定并刷新入库副本 —— 与桌面端
-# bindings.ts 相同的"生成物入库 + diff 新鲜度门禁"纪律。
+# committed copy under android/app/src/main/uniffi/. Generated artifacts
+# live in the repo and are kept fresh by a diff gate against the Rust FFI.
+# 重新生成 pdf-core-ffi 的 UniFFI Kotlin 绑定并刷新入库副本，
+# 以 Rust FFI 为事实源，通过 diff 检查生成物的新鲜度。
 #
 # Usage:
 #   scripts/gen-android-bindings.sh           # regenerate + refresh
@@ -31,11 +30,11 @@ if [[ -z "$BINDGEN_VERSION" ]]; then
   exit 1
 fi
 
-TARGET_DIR="$(cargo metadata --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+TARGET_DIR="$(cargo metadata --format-version 1 --locked | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 LIB="$TARGET_DIR/debug/libpdf_core_ffi.so"
 
-echo "==> cargo build -p pdf-core-ffi --lib (host cdylib for library mode)"
-cargo build -p pdf-core-ffi --lib
+echo "==> cargo build --locked -p pdf-core-ffi --lib (host cdylib for library mode)"
+cargo build --locked -p pdf-core-ffi --lib
 if [[ ! -f "$LIB" ]]; then
   echo "error: expected host cdylib at $LIB" >&2
   exit 1

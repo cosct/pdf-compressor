@@ -8,8 +8,7 @@ import androidx.compose.runtime.Composable
 
 /**
  * Material3 scheme honoring the persisted theme mode (follow-system by
- * default). Brand colors align with the desktop build once the palette is
- * extracted from the Tauri theme.
+ * default). Brand colors follow the native desktop palette.
  */
 @Composable
 fun AppTheme(themeMode: ThemeMode = ThemeMode.SYSTEM, content: @Composable () -> Unit) {

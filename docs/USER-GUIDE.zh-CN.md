@@ -32,9 +32,9 @@
 yay -S pdf-compressor-bin     # 二进制包；或 yay -S pdf-compressor（源码包）
 ```
 
-AUR 二进制包（无需 Rust/Node 工具链），内容与 GitHub Release 的 zst 完全一致：GUI（`pdf-compressor`）、命令行（`pdf-compressor-cli`）、KDE Dolphin 右键菜单；GNOME/Nemo 脚本随包放在 `/usr/share/pdf-compressor/nautilus/`。源码包 `pdf-compressor` 从同一 Release 自动更新（cargo + pnpm 从源码构建），两者文件布局一致，互相 provides/conflicts，切换时会自动替换。
+1.0 AUR 二进制包来自原生 GPUI zst：GUI（`pdf-compressor`）、CLI（`pdf-compressor-cli`）、KDE 菜单和 GNOME/Nemo 脚本及安装器。源码包直接使用 Cargo，不再构建 WebView/前端；两包保持 provides/conflicts 与安装布局。AUR 仅在对应 Release 公开后跟随。
 
-自行构建 zst：`pnpm run tauri:arch`（详见 [`packaging/archlinux/README.md`](../packaging/archlinux/README.md)）。
+自行构建：先构建 GPUI/CLI，再运行 `bash scripts/build-arch-bundle.sh --gui <GUI路径> --cli <CLI路径> --output-dir <隔离输出目录>`（详见 [`packaging/archlinux/README.md`](../packaging/archlinux/README.md)）。
 
 ### Windows
 
@@ -43,31 +43,40 @@ AUR 二进制包（无需 Rust/Node 工具链），内容与 GitHub Release 的 
 - 安装 GUI 与命令行工具（`安装目录\binaries\pdf-compressor-cli.exe`）
 - 注册资源管理器 PDF 右键子菜单（卸载时自动清理）
 
-便携版可执行文件也在 Release 资产中。
+1.0 Windows 安装主文件保留 `app.exe` 名称，但内容是 GPUI 程序；不承诺旧的单文件便携产品。
 
 ### macOS
 
-从 [Releases](https://github.com/cosct/pdf-compressor/releases) 下载 `.dmg`（通用二进制，Intel/Apple Silicon 均可）。可选安装访达快速操作：
+从 [Releases](https://github.com/cosct/pdf-compressor/releases) 下载 universal `.dmg`（Intel/Apple Silicon）。可选安装随包的访达快速操作：
 
 ```bash
-bash packaging/macos/quick-action/install.sh
-# 应用不在 /Applications 时：install.sh "/实际路径/PDF Compressor.app/Contents/Resources/binaries/pdf-compressor-cli"
+bash "/Applications/PDF Compressor.app/Contents/Resources/quick-action/install.sh"
+# 应用不在 /Applications 时给安装脚本传实际 CLI 路径。
+# --dry-run 可查看操作，--services-dir 可使用隔离测试目录。
 ```
 
 ### 源码构建（任意平台）
 
 ```bash
-pnpm install
-pnpm run tauri build          # 产出各平台安装包
+cargo build --release --locked -p pdf-compressor-gui --features jpx,cmyk-cms
+cargo build --release --locked -p pdf-core --bin pdf-compressor-cli --features jpx,cmyk-cms
+# 安装包还需要所在平台的打包工具：
+cargo run --locked -p xtask -- package --target <目标平台> --format all
 ```
 
-依赖：Rust 1.93+（引擎 crate 为 1.88+）、Node.js 22+、pnpm；Linux 另需 `webkit2gtk-4.1`、`gtk3`、`librsvg`。
+GUI 需要 Rust **1.100+**；Linux 需要 XCB、xkbcommon、字体/Wayland/EGL/Vulkan 等平台库，不再需要 WebKit。
+版本检查使用 Node 内建脚本，不需要安装 npm 依赖。工具与具体 target 见 [开发指南](DEVELOPMENT.md)。
+公开版本以 Releases 为准；未公开的 1.0 草稿不是已经可下载的 GPUI 正式发行。
+
+### 从旧桌面升级
+
+保存的预设和快速配置沿用原迁移；产品身份和随包 CLI 位置保持。旧 WebView localStorage 队列不会自动迁入，
+请重新添加待处理 PDF、重新应用未保存的逐文件修改。不要通过删除配置目录来“迁移”队列；先关闭应用并备份配置。
 
 ### 安卓（原生版，起步中）
 
 安卓原生版（Kotlin + Compose，引擎与桌面同源）处于早鸟阶段：APK 从
-GitHub Releases 的 CI 工件构建、本地签名后随 Release 直发（随
-SHA256SUMS 校验），F-Droid/Play 上架另行评估。功能与桌面对齐：
+GitHub Releases 的 CI 工件构建、本地签名后独立直发（与桌面端 `SHA256SUMS` 分开校验），F-Droid/Play 上架另行评估。功能与桌面对齐：
 
 - 单文件：SAF 选档 → 分析（分类/预估/推荐预设）→ 预设面板（自动 +
   三预设 + 质量/边长自定义）→ 压缩（进度/取消/密码重试）→ 保存/分享；
@@ -90,14 +99,15 @@ Android 会在读取前检查已知大小，并限制未知长度流；输入上
 
 ## 2. 图形界面工作流
 
-![主界面](screenshots/app-main.png)
+![保留的主界面视觉参考](screenshots/app-main.png)
 
-界面分三块：**左侧文件队列**、**右侧预设与活动面板**、**顶部设置入口**。
+图片为原样保留的视觉基准；新版 GPUI 真实截图见[测试记录](TESTING.md)。
+原生界面仍是**左侧文件区**、**固定右控制栏**和**自绘顶部标题栏**；“设置/返回”切换整页，不增加侧栏或独立 quick/update 页面。
 
 ### 基本流程
 
 1. **添加文件**：把一个或多个 PDF 拖进左侧区域，或点击“选择文件”（仅桌面版）。重复添加同一文件会自动忽略。
-2. **自动分析**：每个文件入队后立即分析——分类为文本型 / 混合型 / 扫描型，估算可压缩比例并推荐预设。分析只读原文件，不产生任何输出。
+2. **自动分析**：每个文件入队后自动分析（多核设备最多 2 路并发）——分类为文本型 / 混合型 / 扫描型，估算可压缩比例并推荐预设。分析只读原文件，不产生任何输出；分析期间修改的任务设置会被保留。
 3. **调整设置**：右侧可为当前选中文件单独调整；多个文件时可用“应用到全部”统一。
 4. **开始压缩**：点击“开始压缩”（多文件时按钮显示总数）。多文件按机器核数并行（最多同时 2 个），每个文件可单独取消。
 5. **查看结果**：完成后队列行显示“原始大小 → 压缩后”与节省百分比；可一键打开输出文件或定位到所在文件夹。
@@ -105,7 +115,7 @@ Android 会在读取前检查已知大小，并限制未知长度流；输入上
 ### 文件队列
 
 - 每个文件独立的状态徽标：已入队 / 分析中 / 就绪 / 压缩中 / 完成 / 需要注意
-- 会话持久化：关闭应用再打开，文件列表与逐文件设置自动恢复（已不存在的文件会被跳过并提示）
+- GPUI 会话持久化：关闭再打开可恢复本版本的文件/逐文件设置，已不存在的文件会被跳过；损坏或未来版本状态不被默认覆盖。这不包括旧 WebView 队列自动迁移。
 - 输出目录可全局设置（默认与原文件相同目录）
 
 ### 活动面板
@@ -114,14 +124,14 @@ Android 会在读取前检查已知大小，并限制未知长度流；输入上
 
 ### 设置页
 
-![设置页](screenshots/app-settings.png)
+![保留的设置页视觉参考](screenshots/app-settings.png)
 
-点击顶栏“设置”进入，包含四张卡片：
+点击顶栏“设置”进入整页，外观横跨两列，左压缩参数、右 quick/更新：
 
-- **外观**：主题（跟随系统/浅色/深色）与语言（English/简体中文）
-- **压缩参数预设**：编辑保守/均衡/最大化三个内置预设的参数，或创建自定义预设；保存后全局生效
-- **右键快速压缩**：配置文件管理器右键动作使用的参数（GUI 保存，CLI 读取）
-- **软件更新**：手动检查新版本，确认后下载安装（见[第 7 节](#7-应用内更新)）
+- **外观**：跟随系统/浅色/深色与 English/简体中文，保留 System 语言偏好兼容。
+- **压缩参数预设**：编辑内置/自定义参数；保存成功通过全局通知反馈，不在卡片内增加成功区。
+- **右键快速压缩**：独立草稿，GUI 保存、CLI 读取；恢复默认清空覆盖值，加载损坏配置时普通保存被禁用。
+- **软件更新**：仅手动检查与打开固定发布页；不下载安装或重启（见[第 7 节](#7-应用内更新)）。
 
 ---
 
@@ -158,7 +168,7 @@ Android 会在读取前检查已知大小，并限制未知长度流；输入上
 
 ### 目标大小模式
 
-输入预算（0.1–2048 MB），引擎的行为：
+输入 0.1–2048 MB 范围内的有效预算，引擎的行为：
 
 1. 在**全量程**质量区间二分搜索（上限 100，下限 15），找到能进入预算的最高质量
 2. 整个质量区间都超预算时，按最长边 ×¾ 逐级缩小再搜
@@ -271,7 +281,7 @@ curl -s https://example.com/big.pdf | pdf-compressor-cli compress - --stdout > s
 
 | 平台 | 菜单位置 | 动作 | 启用方式 |
 | --- | --- | --- | --- |
-| KDE Dolphin | PDF 右键 → “PDF 压缩”子菜单 | 应用内配置 / 最大化 / 扫描件灰度 / 黑白 G4 / 5MB 以内 | Arch 包自动安装 |
+| KDE Dolphin | PDF 右键 → “PDF 压缩”子菜单 | 应用内配置 / 最大化 / 扫描件灰度 / 黑白 G4 / 5MB 以内 | Arch / `.deb` 包自动安装 |
 | GNOME Files (Nautilus) / Nemo | 右键 → 脚本 → PDF Compressor | 同上 5 项 | `bash packaging/nautilus/install.sh`（`--uninstall` 移除） |
 | Windows 资源管理器 | PDF 右键 → "Compress with PDF Compressor" 子菜单 | 应用内配置 / 最大化 / 5MB 以内 | NSIS 安装包自动注册 |
 | macOS 访达 | 右键 → 快速操作 → Compress with PDF Compressor | 应用内配置 | `bash packaging/macos/quick-action/install.sh` |
@@ -287,11 +297,13 @@ curl -s https://example.com/big.pdf | pdf-compressor-cli compress - --stdout > s
 
 设置页 → “软件更新” → **检查更新**：
 
-- 有新版本：显示版本号，点击“下载并安装”；完成后按提示重启
-- 已是最新：显示当前版本号
-- 手动触发、无静默自动更新；浏览器预览模式下该功能显示“未配置更新通道”
+- 有新版本：显示版本号和有界纯文本说明，点击“打开项目发布页”手动获取安装包。
+- 已是最新：显示当前版本号；不支持的平台如实提示。
+- 仅手动触发，返回再进入保留会话检查结果；不后台轮询。
 
-更新包经 minisign 公钥验签（公钥内置在应用内），校验不过不会安装。
+GPUI 不会下载、验签、安装更新或重启；清单中的签名非空仅代表结构可用。
+发布端用 Minisign 签名兼容载荷，供旧客户端升级和人工校验，不等于本程序已经有自动安装能力。
+Arch/deb 等系统安装优先使用包管理器。Minisign 不替代 Apple 公证或 Windows Authenticode。
 
 ---
 
@@ -327,10 +339,12 @@ curl -s https://example.com/big.pdf | pdf-compressor-cli compress - --stdout > s
 暂不支持，见[已知限制](#11-已知限制)。
 
 **Q：右键菜单没出现？**
-KDE：确认装的是 Arch 包且未禁用 ServiceMenu。GNOME：运行安装脚本后重启 Nautilus（`nautilus -q`）。Windows：确认用 NSIS 安装包安装（便携版不注册菜单）。macOS：部分系统需要在 系统设置 → 键盘 → 键盘快捷键 → 服务 中手动启用。
+KDE：确认装的是 Arch 或 `.deb` 包且未禁用 ServiceMenu。GNOME：运行安装脚本后重启 Nautilus（`nautilus -q`）。Windows：确认使用 NSIS 安装包完成安装。macOS：部分系统需要在 系统设置 → 键盘 → 键盘快捷键 → 服务 中手动启用。
 
-**Q：怎么彻底重置设置？**
-删除配置目录下的 `pdf-compressor/`（Linux `~/.config/`，Windows `%APPDATA%`，macOS `~/Library/Application Support/`）。队列与设置都在里面，删除不影响已生成的输出文件。
+**Q：怎么重置设置？**
+优先使用设置页的预设/快速配置重置。需要手动处理时，先关闭应用、备份配置目录中的 `gui-state.json`、
+`preset-user-config.json` 和 `quick-profile.json`，再处理需要重置的具体文件，不要直接删除整个目录。
+损坏或未来版本状态保留原文件，不会静默覆盖；旧 WebView 队列不属于新 GPUI 状态。生成的 PDF 不随配置重置删除。
 
 **Q：从 0.7.x 升级后，"转换 CMYK 图片"是开的还是关的？**
 0.8.0 起这项功能默认开启。升级时会自动处理旧配置：0.7 保存的"未开启"（当时的出厂默认）会被重置、跟随新默认变为开启；当时**主动开启**过的保持开启。升级后想关掉：设置里取消勾选，或命令行加 `--no-convert-cmyk`——0.8 起写入的"关闭"代表你的真实选择，不会被再次改动。想确认转换有没有生效：看压缩报告（JSON）里印刷色图片是否计入了 `imagesRecompressed`（而不是被跳过）。注意：自编译且未开启色彩组件的版本没有转换能力，会保持这类图片原样，报告里的跳过原因会写明。
@@ -368,3 +382,6 @@ KDE：确认装的是 Arch 包且未禁用 ServiceMenu。GNOME：运行安装脚
 | 单文件上限 2GiB | 全内存处理的安全上限 | 流式处理在"明确不做清单"中 |
 | 无线性化输出 | 上游 lopdf 的实现是空壳 | 等待上游或另立项 |
 | 不校验 PDF/A 合规 | 输出不保证 PDF/A 档案合规 | 暂无计划 |
+| GPUI 手动升级 | 不提供下载、验签、安装或重启按钮；包管理器安装由包管理器升级 | 当前明确边界 |
+| 旧 WebView 队列 | 不自动迁移，需重新添加待处理 PDF；已保存预设/quick 沿用 | 当前明确边界 |
+| 新版发行验收 | Windows/macOS 真安装、旧版原位升级、OS 签名需独立验证，不以 Linux 包装测试代替 | 见 PLAN-1.0 |

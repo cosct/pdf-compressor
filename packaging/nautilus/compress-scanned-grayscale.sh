@@ -6,7 +6,7 @@ set -euo pipefail
 CLI="${PDF_COMPRESSOR_CLI:-pdf-compressor-cli}"
 [ -x "$(command -v "$CLI")" ] || exit 1
 
-mapfile -t FILES <<<"$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
+mapfile -t FILES <<<"${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-${NEMO_SCRIPT_SELECTED_FILE_PATHS:-}}"
 ARGS=()
 for file in "${FILES[@]}"; do
   [ -n "$file" ] && ARGS+=("$file")

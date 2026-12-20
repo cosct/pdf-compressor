@@ -2,10 +2,10 @@
 //! shells save from their settings page.
 //! 预设用户配置持久化 —— 桌面壳设置页保存的各预设覆盖值。
 //!
-//! Lives in the engine crate (not in a shell) so the Tauri shell and the GPUI
-//! shell read and write the same file with the same migration rules.
-//! 放在引擎 crate 而非某个壳里，Tauri 壳与 GPUI 壳读写同一文件、共用同一套
-//! 迁移规则。
+//! Lives in the engine crate (not in a shell) so the GPUI desktop shell, CLI,
+//! and Android-facing configuration tools share the same migration rules.
+//! 放在引擎 crate 而非某个壳里，让 GPUI 桌面端、CLI 与 Android 配置工具
+//! 共用同一套迁移规则。
 
 use std::{
     fs::{self, File},

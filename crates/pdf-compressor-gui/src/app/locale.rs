@@ -1,225 +1,360 @@
-//! Small static locale catalog used by the native shell while the full UI is
-//! being migrated. YAML catalogs beside the crate remain source material for
-//! the later complete i18n pass.
+//! Typed keys over the embedded YAML catalogs. The app and gpui-component
+//! share rust-i18n's runtime locale; stored preferences remain independent.
 
 use super::prefs::LocalePreference;
-use std::sync::{OnceLock, RwLock};
 
-static CURRENT_LOCALE: OnceLock<RwLock<LocalePreference>> = OnceLock::new();
-fn current_locale() -> LocalePreference {
-    *CURRENT_LOCALE
-        .get_or_init(|| RwLock::new(LocalePreference::System))
-        .read()
-        .expect("locale lock poisoned")
+macro_rules! texts {
+    ($($name:ident => $key:literal),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Text {
+            $($name,)*
+        }
+
+        impl Text {
+            pub fn key(self) -> &'static str {
+                match self {
+                    $(Self::$name => $key,)*
+                }
+            }
+
+            #[cfg(test)]
+            const ALL: &'static [Self] = &[$(Self::$name,)*];
+        }
+    };
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum Text {
-    Title,
-    AddPdfs,
-    CompressSelected,
-    CompressPending,
-    Cancel,
-    Conservative,
-    Balanced,
-    Maximum,
-    Custom,
-    ApplyToAll,
-    ChooseFolder,
-    OutputDirectory,
-    TargetMb,
-    ApplyDirectory,
-    ApplyTarget,
-    Quality,
-    MaxEdge,
-    Images,
-    Streams,
-    StripMetadata,
-    Grayscale,
-    SubsetFonts,
-    Cmyk,
-    SystemTheme,
-    Light,
-    Dark,
-    SystemLanguage,
-    English,
-    Chinese,
-    PdfPassword,
-    RetryAnalysis,
-    Dismiss,
-    Remove,
-    AddFilesHint,
-    ReadyToAnalyze,
-    CompressionFinished,
-    NoSmallerOutput,
-    SavedPercent,
-    AnalyzeSummary,
-    Progress,
-    QueueLocked,
-    FilePickerError,
-    DirectoryPickerError,
-    QueueRestoreError,
-    MissingRestore,
-    ScanPipeline,
-    SettingsRecommended,
-    OnlySessionOutputs,
-    PresetLoadError,
-    On,
-    Off,
+texts! {
+    Title => "app.title",
+    AddPdfs => "app.add_pdfs",
+    CompressSelected => "app.compress_selected",
+    CompressPending => "app.compress_pending",
+    Cancel => "app.cancel",
+    Conservative => "app.conservative",
+    Balanced => "app.balanced",
+    Maximum => "app.maximum",
+    Custom => "app.custom",
+    ApplyToAll => "app.apply_to_all",
+    SavePresetDefaults => "app.save_preset_defaults",
+    PresetSaved => "app.preset_saved",
+    ChooseFolder => "app.choose_folder",
+    OutputDirectory => "app.output_directory",
+    TargetMb => "app.target_mb",
+    ApplyDirectory => "app.apply_directory",
+    ApplyTarget => "app.apply_target",
+    Quality => "app.quality",
+    MaxEdge => "app.max_edge",
+    SizeDecrease => "app.size_decrease",
+    SizeIncrease => "app.size_increase",
+    Images => "app.images",
+    Streams => "app.streams",
+    StripMetadata => "app.strip_metadata",
+    Grayscale => "app.grayscale",
+    BilevelCodec => "app.bilevel_codec",
+    BilevelG4 => "app.bilevel_g4",
+    BilevelJpeg => "app.bilevel_jpeg",
+    SubsetFonts => "app.subset_fonts",
+    Cmyk => "app.cmyk",
+    SystemTheme => "app.system_theme",
+    Light => "app.light",
+    Dark => "app.dark",
+    SystemLanguage => "app.system_language",
+    English => "app.english",
+    Chinese => "app.chinese",
+    PdfPassword => "app.pdf_password",
+    RetryAnalysis => "app.retry_analysis",
+    Dismiss => "app.dismiss",
+    Remove => "app.remove",
+    OpenOutput => "app.open_output",
+    RevealOutput => "app.reveal_output",
+    AddFilesHint => "app.add_files_hint",
+    ReadyToAnalyze => "app.ready_to_analyze",
+    CompressionFinished => "app.compression_finished",
+    NoSmallerOutput => "app.no_smaller_output",
+    SavedPercent => "app.saved_percent",
+    AnalyzeSummary => "app.analyze_summary",
+    AnalysisEstimate => "app.analysis_estimate",
+    AnalysisSignals => "app.analysis_signals",
+    CompressionSummary => "app.compression_summary",
+    Progress => "app.progress",
+    QueueLocked => "app.queue_locked",
+    FilePickerError => "app.file_picker_error",
+    DirectoryPickerError => "app.directory_picker_error",
+    QueueRestoreError => "app.queue_restore_error",
+    QueueSaveError => "app.queue_save_error",
+    MissingRestore => "app.missing_restore",
+    ScanPipeline => "app.scan_pipeline",
+    SettingsRecommended => "app.settings_recommended",
+    OnlySessionOutputs => "app.only_session_outputs",
+    PresetLoadError => "app.preset_load_error",
+    PresetLoadFailed => "app.preset_load_failed",
+    QuickSettings => "app.quick_settings",
+    BackToQueue => "app.back_to_queue",
+    QuickDescription => "app.quick_description",
+    QuickMode => "app.quick_mode",
+    QuickTarget => "app.quick_target",
+    QuickColorMode => "app.quick_color_mode",
+    QuickColor => "app.quick_color",
+    QuickGray => "app.quick_gray",
+    QuickBlackWhite => "app.quick_black_white",
+    QuickFollowsPresets => "app.quick_follows_presets",
+    QuickNote => "app.quick_note",
+    QuickSave => "app.quick_save",
+    QuickSaving => "app.quick_saving",
+    QuickSaved => "app.quick_saved",
+    QuickReset => "app.quick_reset",
+    QuickResetDone => "app.quick_reset_done",
+    QuickLoading => "app.quick_loading",
+    QuickReload => "app.quick_reload",
+    QuickLoadFailed => "app.quick_load_failed",
+    QuickSaveFailed => "app.quick_save_failed",
+    QuickTargetInvalid => "app.quick_target_invalid",
+    Updates => "update.title",
+    UpdateCurrentVersion => "update.current_version",
+    UpdateCheck => "update.check",
+    UpdateChecking => "update.checking",
+    UpdateIdle => "update.idle",
+    UpdateCurrent => "update.current",
+    UpdateAvailable => "update.available",
+    UpdateReleases => "update.releases",
+    UpdateUnsupported => "update.unsupported",
+    UpdateBoundary => "update.boundary",
+    UpdateNotes => "update.notes",
+    UpdateNotesTruncated => "update.notes_truncated",
+    UpdateNetworkError => "update.network_error",
+    UpdateTimeout => "update.timeout",
+    UpdateHttpError => "update.http_error",
+    UpdateTooLarge => "update.too_large",
+    UpdateInvalidManifest => "update.invalid_manifest",
+    UpdateUnsafeUrl => "update.unsafe_url",
+    UpdateRedirectLimit => "update.redirect_limit",
+    UpdateOpenFailed => "update.open_failed",
+    On => "app.on",
+    Off => "app.off",
+}
+
+pub fn current() -> String {
+    rust_i18n::locale().to_string()
 }
 
 pub fn text(id: Text) -> String {
-    let chinese = matches!(current_locale(), LocalePreference::ChineseSimplified);
-    let value = match (chinese, id) {
-        (true, Text::Title) => "PDF 压缩器",
-        (false, Text::Title) => "PDF Compressor",
-        (true, Text::AddPdfs) => "添加 PDF",
-        (false, Text::AddPdfs) => "Add PDFs",
-        (true, Text::CompressSelected) => "压缩选中项",
-        (false, Text::CompressSelected) => "Compress selected",
-        (true, Text::CompressPending) => "压缩待处理项",
-        (false, Text::CompressPending) => "Compress pending",
-        (true, Text::Cancel) => "取消",
-        (false, Text::Cancel) => "Cancel",
-        (true, Text::Conservative) => "保守",
-        (false, Text::Conservative) => "Conservative",
-        (true, Text::Balanced) => "均衡",
-        (false, Text::Balanced) => "Balanced",
-        (true, Text::Maximum) => "最大压缩",
-        (false, Text::Maximum) => "Maximum",
-        (true, Text::Custom) => "自定义",
-        (false, Text::Custom) => "Custom",
-        (true, Text::ApplyToAll) => "应用到全部任务",
-        (false, Text::ApplyToAll) => "Apply settings to all",
-        (true, Text::ChooseFolder) => "选择文件夹…",
-        (false, Text::ChooseFolder) => "Choose folder…",
-        (true, Text::OutputDirectory) => "输出目录",
-        (false, Text::OutputDirectory) => "Output directory",
-        (true, Text::TargetMb) => "目标大小（MB）",
-        (false, Text::TargetMb) => "Target size (MB)",
-        (true, Text::ApplyDirectory) => "应用目录",
-        (false, Text::ApplyDirectory) => "Apply directory",
-        (true, Text::ApplyTarget) => "应用目标大小",
-        (false, Text::ApplyTarget) => "Apply target",
-        (true, Text::Quality) => "质量 %{value}",
-        (false, Text::Quality) => "Quality %{value}",
-        (true, Text::MaxEdge) => "最大边长 %{value}%",
-        (false, Text::MaxEdge) => "Max edge %{value}%",
-        (true, Text::Images) => "图片优化：%{state}",
-        (false, Text::Images) => "Images: %{state}",
-        (true, Text::Streams) => "流压缩：%{state}",
-        (false, Text::Streams) => "Streams: %{state}",
-        (true, Text::StripMetadata) => "清除元数据：%{state}",
-        (false, Text::StripMetadata) => "Strip metadata: %{state}",
-        (true, Text::Grayscale) => "灰度：%{state}",
-        (false, Text::Grayscale) => "Grayscale: %{state}",
-        (true, Text::SubsetFonts) => "字体子集化：%{state}",
-        (false, Text::SubsetFonts) => "Subset fonts: %{state}",
-        (true, Text::Cmyk) => "CMYK 转换：%{state}",
-        (false, Text::Cmyk) => "CMYK conversion: %{state}",
-        (true, Text::SystemTheme) => "跟随系统主题",
-        (false, Text::SystemTheme) => "System theme",
-        (true, Text::Light) => "浅色",
-        (false, Text::Light) => "Light",
-        (true, Text::Dark) => "深色",
-        (false, Text::Dark) => "Dark",
-        (true, Text::SystemLanguage) => "跟随系统语言",
-        (false, Text::SystemLanguage) => "System language",
-        (true, Text::English) => "English",
-        (false, Text::English) => "English",
-        (true, Text::Chinese) => "简体中文",
-        (false, Text::Chinese) => "简体中文",
-        (true, Text::PdfPassword) => "PDF 密码",
-        (false, Text::PdfPassword) => "PDF password",
-        (true, Text::RetryAnalysis) => "重试分析",
-        (false, Text::RetryAnalysis) => "Retry analysis",
-        (true, Text::Dismiss) => "关闭",
-        (false, Text::Dismiss) => "Dismiss",
-        (true, Text::Remove) => "移除",
-        (false, Text::Remove) => "Remove",
-        (true, Text::AddFilesHint) => "添加 PDF 文件以开始。",
-        (false, Text::AddFilesHint) => "Add PDF files to begin.",
-        (true, Text::ReadyToAnalyze) => "准备分析。",
-        (false, Text::ReadyToAnalyze) => "Ready to analyze.",
-        (true, Text::CompressionFinished) => "压缩完成。",
-        (false, Text::CompressionFinished) => "Compression finished.",
-        (true, Text::NoSmallerOutput) => "原文件已经更小，因此没有写入输出文件。",
-        (false, Text::NoSmallerOutput) => "The original is already smaller; no output was written.",
-        (true, Text::SavedPercent) => "已节省 %{percent}%，保存到 %{path}",
-        (false, Text::SavedPercent) => "Saved %{percent}% to %{path}",
-        (true, Text::AnalyzeSummary) => "%{pages} 页 · %{images} 张图片 · %{kind} · 推荐 %{preset}",
-        (false, Text::AnalyzeSummary) => {
-            "%{pages} pages · %{images} images · %{kind} · recommended %{preset}"
-        }
-        (true, Text::Progress) => "%{phase} · %{percent}%",
-        (false, Text::Progress) => "%{phase} · %{percent}%",
-        (true, Text::QueueLocked) => "压缩运行时队列已锁定。",
-        (false, Text::QueueLocked) => "The queue is locked while compression is running.",
-        (true, Text::FilePickerError) => "文件选择器：%{error}",
-        (false, Text::FilePickerError) => "File picker: %{error}",
-        (true, Text::DirectoryPickerError) => "目录选择器：%{error}",
-        (false, Text::DirectoryPickerError) => "Directory picker: %{error}",
-        (true, Text::QueueRestoreError) => "恢复队列：%{error}",
-        (false, Text::QueueRestoreError) => "Queue restore: %{error}",
-        (true, Text::MissingRestore) => "恢复队列时跳过了 %{count} 个不存在的 PDF 文件。",
-        (false, Text::MissingRestore) => {
-            "Skipped %{count} missing PDF file(s) while restoring the queue."
-        }
-        (true, Text::ScanPipeline) => "扫描件：已启用图片优化和流压缩。",
-        (false, Text::ScanPipeline) => {
-            "Scan-heavy document: image and stream optimization are enabled."
-        }
-        (true, Text::SettingsRecommended) => "当前设置与推荐设置一致。",
-        (false, Text::SettingsRecommended) => {
-            "The selected settings match the current recommendation."
-        }
-        (true, Text::OnlySessionOutputs) => "只能打开本次会话生成的文件。",
-        (false, Text::OnlySessionOutputs) => {
-            "Only files produced during this session can be opened."
-        }
-        (true, Text::PresetLoadError) => "加载预设设置失败。",
-        (false, Text::PresetLoadError) => "Failed to load preset settings.",
-        (true, Text::On) => "开",
-        (false, Text::On) => "on",
-        (true, Text::Off) => "关",
-        (false, Text::Off) => "off",
-    };
-    value.to_owned()
+    text_in(id, &current())
+}
+
+pub fn text_in(id: Text, locale: &str) -> String {
+    text_with_in(id, locale, &[])
 }
 
 pub fn text_with(id: Text, values: &[(&str, &str)]) -> String {
-    values.iter().fold(text(id), |text, (key, value)| {
-        text.replace(&format!("%{{{key}}}"), value)
-    })
+    text_with_in(id, &current(), values)
 }
+
+pub fn text_with_in(id: Text, locale: &str, values: &[(&str, &str)]) -> String {
+    translate_in(locale, id.key(), values).unwrap_or_else(|| id.key().to_owned())
+}
+
+pub fn translate_in(locale: &str, key: &str, values: &[(&str, &str)]) -> Option<String> {
+    let template = crate::_rust_i18n_try_translate(locale, key)?;
+    let patterns = values.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+    let replacements = values
+        .iter()
+        .map(|(_, value)| (*value).to_owned())
+        .collect::<Vec<_>>();
+    Some(rust_i18n::replace_patterns(
+        &template,
+        &patterns,
+        &replacements,
+    ))
+}
+
 pub fn set_locale(preference: LocalePreference) {
-    *CURRENT_LOCALE
-        .get_or_init(|| RwLock::new(LocalePreference::System))
-        .write()
-        .expect("locale lock poisoned") = preference;
-    gpui_component::set_locale(match preference {
+    let system = matches!(preference, LocalePreference::System)
+        .then(sys_locale::get_locale)
+        .flatten();
+    gpui_component::set_locale(resolve(preference, system.as_deref()));
+}
+
+fn resolve(preference: LocalePreference, system: Option<&str>) -> &'static str {
+    match preference {
+        LocalePreference::English => "en",
         LocalePreference::ChineseSimplified => "zh-CN",
-        LocalePreference::English | LocalePreference::System => "en",
-    });
+        LocalePreference::System => {
+            let language = system
+                .unwrap_or_default()
+                .trim()
+                .split(['-', '_', '.', '@'])
+                .next()
+                .unwrap_or_default();
+            if language.eq_ignore_ascii_case("zh") {
+                "zh-CN"
+            } else {
+                "en"
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
-    #[test]
-    fn locale_catalog_has_both_supported_languages() {
-        set_locale(LocalePreference::English);
-        assert_eq!(text(Text::AddPdfs), "Add PDFs");
-        set_locale(LocalePreference::ChineseSimplified);
-        assert_eq!(text(Text::AddPdfs), "添加 PDF");
-        set_locale(LocalePreference::English);
+
+    fn catalog(raw: &str) -> BTreeMap<String, String> {
+        fn flatten(prefix: &str, value: &serde_json::Value, result: &mut BTreeMap<String, String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, value) in map {
+                        if key == "_version" {
+                            continue;
+                        }
+                        let key = if prefix.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{prefix}.{key}")
+                        };
+                        flatten(&key, value, result);
+                    }
+                }
+                serde_json::Value::String(text) => {
+                    assert!(
+                        result.insert(prefix.to_owned(), text.clone()).is_none(),
+                        "duplicate key: {prefix}"
+                    );
+                }
+                _ => panic!("translation must be a string: {prefix}"),
+            }
+        }
+        let value = serde_saphyr::from_str(raw).expect("valid YAML catalog");
+        let mut result = BTreeMap::new();
+        flatten("", &value, &mut result);
+        result
     }
+
+    fn placeholders(template: &str) -> BTreeSet<&str> {
+        let mut remaining = template;
+        let mut result = BTreeSet::new();
+        while let Some((_, tail)) = remaining.split_once("%{") {
+            let (name, rest) = tail.split_once('}').expect("complete placeholder");
+            assert!(
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            );
+            result.insert(name);
+            remaining = rest;
+        }
+        result
+    }
+
     #[test]
-    fn interpolates_simple_display_values() {
-        set_locale(LocalePreference::English);
+    fn yaml_catalogs_have_identical_keys_placeholders_and_embedded_values() {
+        let en = catalog(include_str!("../../locales/en.yml"));
+        let zh = catalog(include_str!("../../locales/zh-CN.yml"));
+        assert_eq!(en.keys().collect::<Vec<_>>(), zh.keys().collect::<Vec<_>>());
+        for (key, template) in &en {
+            assert!(
+                !template.is_empty() && !zh[key].is_empty(),
+                "empty translation: {key}"
+            );
+            assert_eq!(placeholders(template), placeholders(&zh[key]), "key: {key}");
+            assert_eq!(
+                translate_in("en", key, &[]).as_deref(),
+                Some(template.as_str())
+            );
+            assert_eq!(
+                translate_in("zh-CN", key, &[]).as_deref(),
+                Some(zh[key].as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn every_typed_key_and_engine_error_is_present_in_both_catalogs() {
+        let en = catalog(include_str!("../../locales/en.yml"));
+        let zh = catalog(include_str!("../../locales/zh-CN.yml"));
+        for id in Text::ALL {
+            assert!(
+                en.contains_key(id.key()) && zh.contains_key(id.key()),
+                "missing {:?}",
+                id
+            );
+        }
+        let expected = pdf_core::error::ERROR_CODES
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        for translations in [&en, &zh] {
+            let actual = translations
+                .keys()
+                .filter(|key| key.starts_with("error."))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_translations_and_unknown_locale_fallback_are_deterministic() {
+        assert_eq!(text_in(Text::AddPdfs, "en"), "Add PDFs");
+        assert_eq!(text_in(Text::AddPdfs, "zh-CN"), "添加 PDF");
+        assert_eq!(text_in(Text::AddPdfs, "fr-FR"), "Add PDFs");
+        assert!(translate_in("en", "unknown.key", &[]).is_none());
+    }
+
+    #[test]
+    fn interpolation_never_reprocesses_inserted_values() {
         assert_eq!(
-            text_with(Text::Progress, &[("phase", "analyzing"), ("percent", "25")]),
-            "analyzing · 25%"
+            text_with_in(
+                Text::SavedPercent,
+                "en",
+                &[("path", "/tmp/%{percent}.pdf"), ("percent", "25")]
+            ),
+            "Saved 25% to /tmp/%{percent}.pdf"
         );
+        assert_eq!(
+            text_with_in(
+                Text::Progress,
+                "zh-CN",
+                &[("phase", "%{percent} 分析中"), ("percent", "25")]
+            ),
+            "%{percent} 分析中 · 25%"
+        );
+        assert_eq!(text_with_in(Text::Quality, "en", &[]), "Quality %{value}");
+    }
+
+    #[test]
+    fn system_locale_normalization_and_explicit_preferences() {
+        for system in [
+            "zh",
+            "zh-CN",
+            "zh-Hans-CN",
+            "zh_TW.UTF-8",
+            " ZH_cn@variant ",
+            "zh-Hant-HK",
+        ] {
+            assert_eq!(
+                resolve(LocalePreference::System, Some(system)),
+                "zh-CN",
+                "{system}"
+            );
+            assert_eq!(resolve(LocalePreference::English, Some(system)), "en");
+        }
+        for system in [
+            None,
+            Some(""),
+            Some("C"),
+            Some("POSIX"),
+            Some("en-US"),
+            Some("de_DE.UTF-8"),
+            Some("zhh"),
+        ] {
+            assert_eq!(
+                resolve(LocalePreference::System, system),
+                "en",
+                "{system:?}"
+            );
+            assert_eq!(
+                resolve(LocalePreference::ChineseSimplified, system),
+                "zh-CN"
+            );
+        }
     }
 }

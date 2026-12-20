@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Released tag to publish (e.g. v0.7.1)'
+        description: 'Released tag to publish (e.g. v1.0.0)'
         required: true
         type: string
 
@@ -33,7 +33,9 @@ jobs:
       # base-devel ships neither git nor openssh; curl verifies the release
       # assets anonymously before anything is pushed.
       - name: Install container tools
-        run: pacman -Syu --noconfirm archlinux-keyring git openssh curl
+        run: |
+          pacman -Sy --noconfirm archlinux-keyring
+          pacman -Syu --noconfirm git openssh curl
 
       # The tag's tree is what the source package builds from — check out the
       # released tag, not the branch head.

@@ -1,67 +1,146 @@
-use std::{collections::VecDeque, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use async_channel::Receiver;
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Entity, ExternalPaths, PathPromptOptions, Window, WindowBounds,
-    WindowOptions, div, px, size,
+    AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, PathPromptOptions, Pixels, Point,
+    Window, WindowBounds, WindowOptions, px, size,
 };
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputContentType, InputState};
-use gpui_component::progress::Progress;
-use gpui_component::{ActiveTheme, Disableable, TitleBar, h_flex, v_flex};
-use pdf_core::models::ProgressUpdate;
+use gpui_component::TitleBar;
+use gpui_component::input::{InputEvent, InputState};
+use gpui_kit::base::slider::{SliderEvent, SliderState, SliderValue};
+use pdf_core::{BilevelCodec, models::ProgressUpdate};
+
+pub(crate) mod copy;
+pub(crate) mod design;
+mod overlays;
+pub(crate) mod primitives;
+mod queue_panel;
+mod settings_panel;
+mod shell;
+#[cfg(test)]
+mod visual;
 
 use super::{
     engine,
     job::{JobId, JobStatus},
     locale::{self, Text},
+    notices::{Notice, NoticeContext, NoticeTone},
+    outputs::SessionOutputs,
     persistence,
     prefs::{LocalePreference, Preferences, ThemePreference},
     presets::Presets,
     queue::{Queue, QueueMutation},
-    scheduler::{CancelToken, Scheduler, compression_concurrency},
-    settings::Preset,
+    quick_profile::{ColorMode, TargetUnit},
+    quick_profile_view::{QuickProfileEvent, QuickProfilePaths, QuickProfileView},
+    scheduler::{CancelToken, Scheduler, analysis_concurrency, compression_concurrency},
+    settings::{MAX_TARGET_SIZE_MB, MIN_TARGET_SIZE_MB, Preset, Settings},
+    update_view::{UpdateServices, UpdateView},
 };
+
+#[cfg(test)]
+type OutputOpener =
+    std::sync::Arc<dyn Fn(&std::path::Path, bool) -> Result<(), pdf_core::AppError> + Send + Sync>;
 
 pub struct AppView {
     queue: Queue,
     scheduler: Scheduler,
     analysis_running: bool,
+    analysis_workers: usize,
     compression_targets: VecDeque<JobId>,
     compression_workers: usize,
     compression_limit: usize,
     preferences: Preferences,
+    settings_open: bool,
+    advanced_open: bool,
+    target_mode: bool,
+    target_invalid: bool,
+    target_unit: TargetUnit,
+    main_unit_open: bool,
+    main_unit_index: usize,
+    main_unit_focus: FocusHandle,
+    main_unit_trigger: FocusHandle,
+    native_available: bool,
+    input_window: AnyWindowHandle,
     output_dir_input: Entity<InputState>,
     target_size_input: Entity<InputState>,
+    quality_input: Entity<InputState>,
+    percent_input: Entity<InputState>,
+    quality_slider: Entity<SliderState>,
+    percent_slider: Entity<SliderState>,
+    quality_invalid: bool,
+    percent_invalid: bool,
+    preset_saving: bool,
+    presets_load_failed: bool,
+    control_focus: HashMap<&'static str, FocusHandle>,
     password_input: Entity<InputState>,
+    password_for: Option<(JobId, u64)>,
+    dismissed_password: Option<(JobId, u64)>,
+    context_menu: Option<(JobId, Point<Pixels>)>,
+    context_focus: FocusHandle,
+    row_focus: HashMap<JobId, FocusHandle>,
     toasts: super::toasts::Toasts,
-    state_path: Option<PathBuf>,
-    persist_generation: u64,
-    last_error: Option<String>,
+    toast_timer_generation: u64,
+    outputs: SessionOutputs,
+    state_writer: persistence::GuiStateWriter,
+    restore_complete: bool,
+    restoring_entries: Vec<persistence::PersistedEntry>,
+    pending_external_paths: Vec<PathBuf>,
+    #[cfg(test)]
+    _config_fixture: tempfile::TempDir,
+    quick_profile: Option<Entity<QuickProfileView>>,
+    quick_profile_paths: Option<QuickProfilePaths>,
+    update_view: Option<Entity<UpdateView>>,
+    update_services: Option<UpdateServices>,
+    #[cfg(test)]
+    output_opener: Option<OutputOpener>,
+    last_error: Option<Notice>,
 }
 
 impl AppView {
     pub fn build(window: &mut Window, cx: &mut App) -> Entity<Self> {
-        let state_path = persistence::default_queue_state_path().ok();
-        Self::build_with_state_path(window, cx, state_path)
+        #[cfg(not(test))]
+        let (state_path, presets_result) = (
+            persistence::default_queue_state_path().ok(),
+            Presets::load_default(),
+        );
+        #[cfg(test)]
+        let (state_path, presets_result) = (None, Ok(Presets::default()));
+        Self::build_with_environment(window, cx, state_path, presets_result)
     }
 
+    #[cfg(test)]
     fn build_with_state_path(
         window: &mut Window,
         cx: &mut App,
         state_path: Option<PathBuf>,
     ) -> Entity<Self> {
+        // A fixture path is not permission to read shared user configuration.
+        Self::build_with_environment(window, cx, state_path, Ok(Presets::default()))
+    }
+
+    fn build_with_environment(
+        window: &mut Window,
+        cx: &mut App,
+        state_path: Option<PathBuf>,
+        presets_result: Result<Presets, pdf_core::AppError>,
+    ) -> Entity<Self> {
         let mut queue = Queue::new();
-        if let Ok(presets) = Presets::load_default() {
-            queue.presets = presets;
-            queue.draft_settings = queue.presets.settings_for(Preset::Balanced);
-        }
-        let output_dir_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Output directory"));
-        let target_size_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Target size (MB)"));
-        let password_input = cx.new(|cx| InputState::new(window, cx).placeholder("PDF password"));
+        let (presets_load_failed, preset_error) = match presets_result {
+            Ok(presets) => {
+                queue.presets = presets;
+                queue.draft_settings = queue.presets.settings_for(Preset::Balanced);
+                (false, None)
+            }
+            Err(error) => (
+                true,
+                Some(Notice::from(error).with_context(NoticeContext::PresetLoad)),
+            ),
+        };
         let mut restored_entries = Vec::new();
         let mut preferences = Preferences::default();
         let mut restore_error = None;
@@ -71,147 +150,565 @@ impl AppView {
                     preferences = state.preferences;
                     restored_entries = state.entries;
                 }
-                Err(error) => restore_error = Some(format!("queue restore: {error}")),
+                Err(error) => {
+                    let error = match error {
+                        persistence::GuiStateError::Io(error) => pdf_core::AppError::Io(error),
+                        error => pdf_core::AppError::Config(error.to_string()),
+                    };
+                    restore_error =
+                        Some(Notice::from(error).with_context(NoticeContext::QueueRestore));
+                }
             }
         }
-        let view = Self {
+        apply_preferences(&preferences, Some(window), cx);
+        let output_dir_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(locale::text(Text::OutputDirectory)));
+        let target_size_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(locale::text(Text::TargetMb)));
+        let quality_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(queue.draft_settings.image_quality.to_string())
+        });
+        let percent_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(queue.draft_settings.max_image_size_percent.to_string())
+        });
+        let quality_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(f32::from(queue.draft_settings.image_quality))
+        });
+        let percent_slider = cx.new(|_| {
+            SliderState::new()
+                .min(5.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(f32::from(queue.draft_settings.max_image_size_percent))
+        });
+        let password_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(locale::text(Text::PdfPassword)));
+        let mut toasts = super::toasts::Toasts::default();
+        let now = cx.background_executor().now();
+        if let Some(notice) = &restore_error {
+            toasts.push_at(notice.clone(), now);
+        }
+        if let Some(notice) = &preset_error {
+            toasts.push_at(notice.clone(), now);
+        }
+        let state_writer = persistence::GuiStateWriter::new(state_path, restore_error.is_none());
+        let last_error = preset_error.or(restore_error);
+        let restore_complete = restored_entries.is_empty();
+        #[cfg(test)]
+        let config_fixture =
+            tempfile::tempdir().expect("create isolated GUI configuration fixture");
+        #[cfg(test)]
+        let quick_profile_paths = Some(QuickProfilePaths {
+            profile: config_fixture.path().join("quick-profile.json"),
+            presets: config_fixture.path().join("preset-user-config.json"),
+        });
+        #[cfg(not(test))]
+        let quick_profile_paths = None;
+        let mut view = Self {
             queue,
             scheduler: Scheduler::default(),
             analysis_running: false,
+            analysis_workers: 0,
             compression_targets: VecDeque::new(),
             compression_workers: 0,
             compression_limit: 0,
             preferences,
+            settings_open: false,
+            advanced_open: true,
+            target_mode: false,
+            target_invalid: false,
+            target_unit: TargetUnit::Mb,
+            main_unit_open: false,
+            main_unit_index: 1,
+            main_unit_focus: cx.focus_handle(),
+            main_unit_trigger: cx.focus_handle(),
+            native_available: true,
+            input_window: window.window_handle(),
             output_dir_input,
             target_size_input,
+            quality_input,
+            percent_input,
+            quality_slider,
+            percent_slider,
+            quality_invalid: false,
+            percent_invalid: false,
+            preset_saving: false,
+            presets_load_failed,
+            control_focus: HashMap::new(),
             password_input,
-            toasts: super::toasts::Toasts::default(),
-            state_path,
-            persist_generation: 0,
-            last_error: restore_error,
+            password_for: None,
+            dismissed_password: None,
+            context_menu: None,
+            context_focus: cx.focus_handle(),
+            row_focus: HashMap::new(),
+            toasts,
+            toast_timer_generation: 0,
+            outputs: SessionOutputs::default(),
+            state_writer,
+            restore_complete,
+            restoring_entries: restored_entries.clone(),
+            pending_external_paths: Vec::new(),
+            #[cfg(test)]
+            _config_fixture: config_fixture,
+            quick_profile: None,
+            quick_profile_paths,
+            update_view: None,
+            update_services: None,
+            #[cfg(test)]
+            output_opener: None,
+            last_error,
         };
         let entries = std::mem::take(&mut restored_entries);
-        apply_preferences(&view.preferences, Some(window), cx);
         let window_handle = window.window_handle();
-        let entity = cx.new(|_| view);
-        let weak = entity.downgrade();
-        cx.spawn(async move |cx| {
-            let existing = cx
-                .background_executor()
-                .spawn(async move {
-                    let original_count = entries.len();
-                    let existing = entries
-                        .into_iter()
-                        .filter(|entry| PathBuf::from(&entry.source_path).exists())
-                        .collect::<Vec<_>>();
-                    (original_count, existing)
-                })
-                .await;
-            let _ = cx.update_window(window_handle, |_, window, cx| {
-                weak.update(cx, |view, cx| {
-                    let (original_count, entries) = existing;
-                    if original_count > entries.len() && !entries.is_empty() {
-                        view.toasts.push(super::notices::Notice {
-                            code: "queue:restoredMissing".into(),
-                            tone: super::notices::NoticeTone::Warning,
-                            values: Default::default(),
-                            fallback: format!(
-                                "Skipped {} missing PDF file(s) while restoring the queue.",
-                                original_count - entries.len()
-                            ),
-                        });
+        let entity = cx.new(|cx| {
+            cx.observe_window_appearance(window, |view: &mut Self, window, cx| {
+                view.system_appearance_changed(window.appearance(), Some(window), cx);
+            })
+            .detach();
+            for (field, slider) in [
+                ("quality", view.quality_slider.clone()),
+                ("size-percent", view.percent_slider.clone()),
+            ] {
+                cx.subscribe(&slider, move |view: &mut Self, _, event, cx| {
+                    if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                        view.set_number(field, f64::from(*value), cx);
                     }
-                    let (_, ids) = persistence::restore_queue(&mut view.queue, &entries);
-                    for id in ids {
-                        view.scheduler.queue_analysis(id);
-                    }
-                    view.sync_selected_inputs(window, cx);
-                    view.start_next_analysis(cx);
-                    cx.notify();
                 })
-            });
-        })
-        .detach();
+                .detach();
+            }
+            for (field, input) in [
+                ("quality", view.quality_input.clone()),
+                ("size-percent", view.percent_input.clone()),
+            ] {
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    move |view: &mut Self, _, event, window, cx| match event {
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            view.apply_number_input(field, window, cx);
+                        }
+                        InputEvent::Change => {
+                            match field {
+                                "quality" => view.quality_invalid = false,
+                                "size-percent" => view.percent_invalid = false,
+                                _ => unreachable!(),
+                            }
+                            cx.notify();
+                        }
+                        InputEvent::Focus => {}
+                    },
+                )
+                .detach();
+            }
+            cx.subscribe_in(
+                &view.target_size_input,
+                window,
+                |view: &mut Self, _, event, window, cx| match event {
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        view.commit_target_size(window, cx);
+                    }
+                    InputEvent::Change => {
+                        view.target_invalid = false;
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {}
+                },
+            )
+            .detach();
+            view.schedule_toast_expiry(cx);
+            view
+        });
+        if !restore_complete {
+            let weak = entity.downgrade();
+            cx.spawn(async move |cx| {
+                let existing = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let original_count = entries.len();
+                        let existing = entries
+                            .into_iter()
+                            .filter(|entry| PathBuf::from(&entry.source_path).exists())
+                            .collect::<Vec<_>>();
+                        (original_count, existing)
+                    })
+                    .await;
+                let _ = cx.update_window(window_handle, |_, window, cx| {
+                    weak.update(cx, |view, cx| {
+                        let (original_count, entries) = existing;
+                        if original_count > entries.len() {
+                            let mut notice =
+                                Notice::local("queue:restoredMissing", NoticeTone::Warning);
+                            notice.values.insert(
+                                "count".into(),
+                                (original_count - entries.len()).to_string(),
+                            );
+                            view.push_toast(notice, cx);
+                        }
+                        let (_, ids) = persistence::restore_queue(&mut view.queue, &entries);
+                        for id in ids {
+                            view.scheduler.queue_analysis(id);
+                        }
+                        // Restore saved settings before admitting any argv, IPC,
+                        // Finder/open-url, browse or drop paths for the same PDF.
+                        view.restore_complete = true;
+                        view.restoring_entries.clear();
+                        view.drain_external_paths(cx);
+                        view.sync_selected_inputs(window, cx);
+                        view.save_queue(cx);
+                        view.start_next_analysis(cx);
+                        cx.notify();
+                    })
+                });
+            })
+            .detach();
+        }
         entity
     }
 
-    fn sync_selected_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let settings = self
-            .queue
+    fn selected_settings(&self) -> Settings {
+        self.queue
             .selected_job()
             .map(|job| job.settings.clone())
-            .unwrap_or_else(|| self.queue.draft_settings.clone());
+            .unwrap_or_else(|| self.queue.draft_settings.clone())
+    }
+
+    fn sync_number_sliders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let settings = self.selected_settings();
+        for (slider, value) in [
+            (&self.quality_slider, f32::from(settings.image_quality)),
+            (
+                &self.percent_slider,
+                f32::from(settings.max_image_size_percent),
+            ),
+        ] {
+            if slider.read(cx).value() != SliderValue::Single(value) {
+                slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+            }
+        }
+    }
+
+    fn sync_number_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let settings = self.selected_settings();
+        self.quality_input.update(cx, |input, cx| {
+            input.set_value(settings.image_quality.to_string(), window, cx);
+        });
+        self.percent_input.update(cx, |input, cx| {
+            input.set_value(settings.max_image_size_percent.to_string(), window, cx);
+        });
+        self.sync_number_sliders(window, cx);
+        self.quality_invalid = false;
+        self.percent_invalid = false;
+    }
+
+    fn sync_selected_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let settings = self.selected_settings();
+        self.target_mode = settings.target_file_size_mb.is_some();
+        self.target_invalid = false;
         let output_dir = settings.output_dir.unwrap_or_default();
         let target_size = settings
             .target_file_size_mb
+            .map(|value| match self.target_unit {
+                TargetUnit::Kb => value * 1024.0,
+                TargetUnit::Mb => value,
+                TargetUnit::Gb => value / 1024.0,
+            })
             .map(|value| value.to_string())
             .unwrap_or_default();
         self.output_dir_input
             .update(cx, |input, cx| input.set_value(output_dir, window, cx));
         self.target_size_input
             .update(cx, |input, cx| input.set_value(target_size, window, cx));
+        self.sync_number_inputs(window, cx);
+    }
+
+    fn defer_sync_selected_inputs(&self, cx: &mut Context<'_, Self>) {
+        let window_handle = self.input_window;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.sync_selected_inputs(window, cx);
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(panel) = &self.quick_profile {
+            if !panel.read(cx).is_busy() {
+                panel.update(cx, |panel, cx| panel.reload(window, cx));
+            }
+        } else {
+            let panel = QuickProfileView::build(window, cx, self.quick_profile_paths.clone());
+            cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+            cx.subscribe(&panel, |view, _, event, cx| {
+                let QuickProfileEvent::Notice(notice) = event;
+                view.push_toast(notice.clone(), cx);
+                cx.notify();
+            })
+            .detach();
+            self.quick_profile = Some(panel);
+        }
+        if self.update_view.is_none() {
+            // Building the manual updater never initiates a network request.
+            let panel = UpdateView::build(cx, self.update_services.clone());
+            cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+            self.update_view = Some(panel);
+        }
+        self.settings_open = true;
+        self.advanced_open = true;
+        self.sync_number_inputs(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.settings_open {
+            // Keep both entities and in-flight work even when returning mid-save.
+            self.settings_open = false;
+            cx.notify();
+        } else {
+            self.open_settings(window, cx);
+        }
     }
 
     fn set_theme(&mut self, preference: ThemePreference, cx: &mut Context<'_, Self>) {
         self.preferences.theme = preference;
         apply_preferences(&self.preferences, None, cx);
+        if let Some(panel) = &self.quick_profile {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(panel) = &self.update_view {
+            panel.update(cx, |_, cx| cx.notify());
+        }
         self.save_queue(cx);
         cx.notify();
     }
 
-    fn set_locale(&mut self, preference: LocalePreference, cx: &mut Context<'_, Self>) {
+    fn system_appearance_changed(
+        &mut self,
+        appearance: gpui::WindowAppearance,
+        window: Option<&mut Window>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.preferences.theme != ThemePreference::System {
+            return;
+        }
+        use gpui_component::theme::Theme;
+        let mode = effective_theme_mode(self.preferences.theme, appearance);
+        if Theme::global(cx).mode == mode {
+            return;
+        }
+        Theme::change(mode, window, cx);
+        if let Some(panel) = &self.quick_profile {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(panel) = &self.update_view {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+        // This changes the effective theme only. Persisted System stays System,
+        // and an OS notification is not a user preference edit or a disk save.
+        cx.notify();
+    }
+
+    fn set_locale(
+        &mut self,
+        preference: LocalePreference,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.preferences.locale = preference;
-        apply_preferences(&self.preferences, None, cx);
+        locale::set_locale(preference);
+        for (input, text) in [
+            (&self.output_dir_input, Text::OutputDirectory),
+            (&self.target_size_input, Text::TargetMb),
+            (&self.password_input, Text::PdfPassword),
+        ] {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(locale::text(text), window, cx);
+            });
+        }
+        if let Some(panel) = &self.quick_profile {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(panel) = &self.update_view {
+            panel.update(cx, |_, cx| cx.notify());
+        }
         self.save_queue(cx);
         cx.notify();
+    }
+
+    fn report_global_error(&mut self, notice: Notice, cx: &mut Context<'_, Self>) {
+        self.last_error = Some(notice.clone());
+        self.push_toast(notice, cx);
+        cx.notify();
+    }
+
+    pub(super) fn push_toast(&mut self, notice: Notice, cx: &mut Context<'_, Self>) -> u64 {
+        let now = cx.background_executor().now();
+        let id = self.toasts.push_at(notice, now);
+        self.schedule_toast_expiry(cx);
+        id
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_toast_with_title(
+        &mut self,
+        notice: Notice,
+        title: impl Into<String>,
+        cx: &mut Context<'_, Self>,
+    ) -> u64 {
+        let now = cx.background_executor().now();
+        let id = self
+            .toasts
+            .push_with_title_at(notice, Some(title.into()), now);
+        self.schedule_toast_expiry(cx);
+        id
+    }
+
+    pub(super) fn pause_toast(&mut self, id: u64, cx: &mut Context<'_, Self>) -> bool {
+        let now = cx.background_executor().now();
+        let changed = self.toasts.pause_at(id, now);
+        if changed {
+            self.schedule_toast_expiry(cx);
+        }
+        changed
+    }
+
+    pub(super) fn resume_toast(&mut self, id: u64, cx: &mut Context<'_, Self>) -> bool {
+        let now = cx.background_executor().now();
+        let changed = self.toasts.resume_at(id, now);
+        if changed {
+            self.schedule_toast_expiry(cx);
+        }
+        changed
+    }
+
+    pub(super) fn schedule_toast_expiry(&mut self, cx: &mut Context<'_, Self>) {
+        self.toast_timer_generation = self.toast_timer_generation.wrapping_add(1);
+        let Some(deadline) = self.toasts.next_deadline() else {
+            return;
+        };
+        let generation = self.toast_timer_generation;
+        let now = cx.background_executor().now();
+        let delay = deadline.saturating_duration_since(now);
+        cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_timer_generation != generation {
+                    return;
+                }
+                let now = cx.background_executor().now();
+                if this.toasts.expire(now) {
+                    cx.notify();
+                }
+                this.schedule_toast_expiry(cx);
+            });
+        })
+        .detach();
     }
 
     fn save_queue(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(path) = self.state_path.clone() else {
+        if !self.restore_complete {
             return;
+        }
+        let revision = match self.state_writer.stage(&self.queue.jobs, &self.preferences) {
+            Ok(Some(revision)) => revision,
+            Ok(None) => return,
+            Err(error) => {
+                self.report_global_error(
+                    Notice::from(error).with_context(NoticeContext::QueueSave),
+                    cx,
+                );
+                return;
+            }
         };
-        self.persist_generation = self.persist_generation.wrapping_add(1);
-        let generation = self.persist_generation;
-        let jobs = self.queue.jobs.clone();
-        let preferences = self.preferences.clone();
+        let writer = self.state_writer.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(800))
                 .await;
-            let current = this
-                .update(cx, |this, _| this.persist_generation == generation)
-                .unwrap_or(false);
-            if !current {
-                return;
-            }
             let result = cx
                 .background_executor()
-                .spawn(async move { persistence::save_gui_state_at(&path, &jobs, &preferences) })
+                .spawn(async move { writer.write_if_current(revision) })
                 .await;
             if let Err(error) = result {
                 let _ = this.update(cx, |this, cx| {
-                    this.last_error = Some(error.to_string());
-                    cx.notify();
+                    this.report_global_error(
+                        Notice::from(error).with_context(NoticeContext::QueueSave),
+                        cx,
+                    );
                 });
             }
         })
         .detach();
     }
 
+    /// Called while a strong view is still held by the runtime's quit observer,
+    /// including LastWindowClosed. No detached write is left behind at exit.
+    pub(crate) fn flush_on_exit(&mut self) -> Result<(), pdf_core::AppError> {
+        if self.restore_complete && self.pending_external_paths.is_empty() {
+            return self
+                .state_writer
+                .finish(&self.queue.jobs, &self.preferences);
+        }
+        let mut snapshot = Queue::new();
+        snapshot.draft_settings = self.queue.draft_settings.clone();
+        if self.restore_complete {
+            snapshot.jobs = self.queue.jobs.clone();
+        } else {
+            persistence::restore_queue(&mut snapshot, &self.restoring_entries);
+        }
+        // The snapshot is unlocked even if a live compression run is locked.
+        // Pending, already-admitted paths survive for the next native launch.
+        snapshot.add_paths(self.pending_external_paths.clone(), &[]);
+        self.state_writer.finish(&snapshot.jobs, &self.preferences)
+    }
+
+    pub(crate) fn buffer_external_paths(&mut self, paths: Vec<PathBuf>) {
+        self.pending_external_paths
+            .extend(paths.into_iter().filter(|path| super::format::is_pdf(path)));
+    }
+
+    fn drain_external_paths(&mut self, cx: &mut Context<'_, Self>) {
+        if self.restore_complete
+            && !self.queue.is_locked()
+            && !self.pending_external_paths.is_empty()
+        {
+            let paths = std::mem::take(&mut self.pending_external_paths);
+            self.add_paths(paths, cx);
+        }
+    }
+
     pub fn receive_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<'_, Self>) {
-        cx.activate(true);
-        if !paths.is_empty() {
+        // The runtime raises/restores the actual window before this call. An
+        // empty request is still an activation, but must not mutate the queue.
+        if paths.is_empty() {
+            return;
+        }
+        if !self.restore_complete || self.queue.is_locked() {
+            self.buffer_external_paths(paths);
+        } else {
+            self.drain_external_paths(cx);
             self.add_paths(paths, cx);
         }
     }
 
     fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<'_, Self>) {
+        if !self.restore_complete {
+            self.buffer_external_paths(paths);
+            return;
+        }
         if self.queue.is_locked() {
-            self.last_error = Some("The queue is locked while compression is running.".into());
-            self.toasts
-                .push(super::notices::Notice::from(pdf_core::AppError::Config(
-                    "The queue is locked while compression is running.".into(),
-                )));
+            self.push_toast(Notice::local("queue:locked", NoticeTone::Warning), cx);
             cx.notify();
             return;
         }
@@ -221,7 +718,7 @@ impl AppView {
             .collect::<Vec<_>>();
         let (mutation, ids) = self.queue.add_paths(paths, &[]);
         if mutation == QueueMutation::Locked {
-            self.last_error = Some("The queue is locked while compression is running.".into());
+            self.push_toast(Notice::local("queue:locked", NoticeTone::Warning), cx);
             cx.notify();
             return;
         }
@@ -246,8 +743,11 @@ impl AppView {
                 Ok(Some(paths)) => this.add_paths(paths, cx),
                 Ok(None) => {}
                 Err(error) => {
-                    this.last_error = Some(format!("file picker: {error:#}"));
-                    cx.notify();
+                    this.report_global_error(
+                        Notice::detail(format!("{error:#}"))
+                            .with_context(NoticeContext::FilePicker),
+                        cx,
+                    );
                 }
             });
         })
@@ -255,76 +755,93 @@ impl AppView {
     }
 
     fn start_next_analysis(&mut self, cx: &mut Context<'_, Self>) {
-        if self.analysis_running
-            || self.scheduler.cancellation_in_flight()
+        if self.scheduler.cancellation_in_flight()
             || self.scheduler.compression_running()
+            || (self.analysis_running && self.analysis_workers == 0)
         {
             return;
         }
-        let Some(id) = self.scheduler.pop_analysis() else {
-            self.start_pending_compression(cx);
-            return;
-        };
-        let Some((token, path, settings, password)) = self.queue.begin_analysis(id) else {
-            self.scheduler.finish_analysis(id);
-            self.start_next_analysis(cx);
-            return;
-        };
-        self.analysis_running = true;
-        let cancel = CancelToken::new();
-        self.scheduler.register_token(id, cancel.clone());
-        let (tx, rx) = async_channel::unbounded::<ProgressUpdate>();
-        self.start_progress_pump(id, token, path.clone(), rx, cx);
+        let total_pending =
+            self.scheduler.active_analysis_len() + self.scheduler.queued_analysis_len();
+        let limit = analysis_concurrency(
+            total_pending,
+            std::thread::available_parallelism().map_or(4, usize::from),
+        );
+        let mut started = 0usize;
+        while let Some(id) = self.scheduler.pop_analysis_with_limit(limit) {
+            let Some((token, path, settings, password)) = self.queue.begin_analysis(id) else {
+                self.scheduler.finish_analysis(id);
+                continue;
+            };
+            self.analysis_workers += 1;
+            self.analysis_running = true;
+            started += 1;
+            let cancel = CancelToken::new();
+            self.scheduler.register_token(id, cancel.clone());
+            let (tx, rx) = async_channel::unbounded::<ProgressUpdate>();
+            self.start_progress_pump(id, token, path.clone(), rx, cx);
 
-        cx.spawn(async move |this, cx| {
-            let path_for_worker = path.clone();
-            let cancel_flag = cancel.flag();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    engine::analyze(
-                        &path_for_worker,
-                        password.as_deref(),
-                        &settings,
-                        &cancel_flag,
-                        |update| {
-                            let _ = tx.send_blocking(update);
-                        },
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.scheduler.unregister_token(id, &cancel);
-                this.scheduler.finish_analysis(id);
-                this.analysis_running = false;
-                if this.scheduler.cancellation_in_flight() {
-                    this.finish_cancel_if_idle();
-                } else {
-                    match result {
-                        Ok(analysis) => {
-                            for note in analysis.notices.clone() {
-                                if matches!(note.level.as_str(), "warning" | "danger") {
-                                    this.toasts.push(note.into());
+            cx.spawn(async move |this, cx| {
+                let path_for_worker = path.clone();
+                let cancel_flag = cancel.flag();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        engine::analyze(
+                            &path_for_worker,
+                            password.as_deref(),
+                            &settings,
+                            &cancel_flag,
+                            |update| {
+                                let _ = tx.send_blocking(update);
+                            },
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.scheduler.unregister_token(id, &cancel);
+                    this.scheduler.finish_analysis(id);
+                    this.analysis_workers = this.analysis_workers.saturating_sub(1);
+                    this.analysis_running = this.analysis_workers > 0;
+                    if this.scheduler.cancellation_in_flight() {
+                        this.finish_cancel_if_idle(cx);
+                    } else {
+                        match result {
+                            Ok(analysis) => {
+                                for note in analysis.notices.clone() {
+                                    if matches!(note.level.as_str(), "warning" | "danger") {
+                                        this.push_toast(note.into(), cx);
+                                    }
+                                }
+                                if this.queue.finish_analysis(id, token, &path, analysis)
+                                    && this.queue.selected == Some(id)
+                                {
+                                    this.defer_sync_selected_inputs(cx);
                                 }
                             }
-                            this.queue.finish_analysis(id, token, &path, analysis);
-                        }
-                        Err(error) => {
-                            this.compression_targets.retain(|target| *target != id);
-                            if !matches!(error, pdf_core::AppError::Cancelled(_)) {
-                                this.toasts.push(super::notices::Notice::from_error(&error));
+                            Err(error) => {
+                                this.compression_targets.retain(|target| *target != id);
+                                if this.queue.fail(id, token, &path, error)
+                                    && let Some(error) =
+                                        this.queue.find(id).and_then(|job| job.error.clone())
+                                {
+                                    this.push_toast(error.into(), cx);
+                                }
                             }
-                            this.queue.fail(id, token, &path, error);
                         }
                     }
-                }
-                this.save_queue(cx);
-                cx.notify();
-                this.start_next_analysis(cx);
-            });
-        })
-        .detach();
-        cx.notify();
+                    this.save_queue(cx);
+                    cx.notify();
+                    this.start_next_analysis(cx);
+                });
+            })
+            .detach();
+        }
+        if started > 0 {
+            cx.notify();
+        } else if self.analysis_workers == 0 && !self.scheduler.has_pending_analysis() {
+            self.start_pending_compression(cx);
+        }
     }
 
     fn start_progress_pump(
@@ -335,28 +852,93 @@ impl AppView {
         rx: Receiver<ProgressUpdate>,
         cx: &mut Context<'_, Self>,
     ) {
+        const PROGRESS_THROTTLE: Duration = Duration::from_millis(33);
         cx.spawn(async move |this, cx| {
+            let mut last_notify: Option<Instant> = None;
+            let mut last_displayed: Option<(String, i32)> = None;
+            let mut suppressed = false;
+            let mut trailing_flush: Option<gpui::Task<()>> = None;
+
             while let Ok(first) = rx.recv().await {
+                let mut warning_notes = Vec::new();
                 let mut latest = first;
-                while let Ok(next) = rx.try_recv() {
+                if let Some(note) = latest.message.take()
+                    && matches!(note.level.as_str(), "warning" | "danger")
+                {
+                    warning_notes.push(note);
+                }
+                while let Ok(mut next) = rx.try_recv() {
+                    if let Some(note) = next.message.take()
+                        && matches!(note.level.as_str(), "warning" | "danger")
+                    {
+                        warning_notes.push(note);
+                    }
                     latest = next;
                 }
+
+                let clamped = if latest.percent.is_finite() {
+                    latest.percent.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let displayed_percent = clamped.round() as i32;
+                let now = cx.background_executor().now();
+                let phase_changed = last_displayed
+                    .as_ref()
+                    .is_none_or(|(phase, _)| phase != &latest.phase);
+                let percent_changed = last_displayed
+                    .as_ref()
+                    .is_none_or(|(_, percent)| *percent != displayed_percent);
+                let completed = displayed_percent >= 100;
+                let interval_elapsed = last_notify
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= PROGRESS_THROTTLE);
+                let should_notify = !warning_notes.is_empty()
+                    || phase_changed
+                    || completed
+                    || (percent_changed && interval_elapsed);
+                let phase_for_cache = should_notify.then(|| latest.phase.clone());
+
                 let alive = this
                     .update(cx, |this, cx| {
                         if !this.scheduler.cancellation_in_flight() {
-                            if let Some(note) = latest.message.clone()
-                                && matches!(note.level.as_str(), "warning" | "danger")
-                            {
-                                this.toasts.push(note.into());
+                            for note in warning_notes {
+                                this.push_toast(note.into(), cx);
                             }
                             this.queue.apply_progress(id, token, &path, latest);
+                            if should_notify {
+                                cx.notify();
+                            }
                         }
-                        cx.notify();
                     })
                     .is_ok();
                 if !alive {
-                    break;
+                    return;
                 }
+
+                if let Some(phase) = phase_for_cache {
+                    trailing_flush = None;
+                    last_notify = Some(now);
+                    last_displayed = Some((phase, displayed_percent));
+                    suppressed = false;
+                } else if percent_changed {
+                    suppressed = true;
+                    if trailing_flush.is_none() {
+                        let remaining = last_notify.map_or(Duration::ZERO, |prev| {
+                            PROGRESS_THROTTLE.saturating_sub(now.saturating_duration_since(prev))
+                        });
+                        let trailing_this = this.clone();
+                        trailing_flush = Some(cx.spawn(async move |cx| {
+                            if !remaining.is_zero() {
+                                cx.background_executor().timer(remaining).await;
+                            }
+                            let _ = trailing_this.update(cx, |_, cx| cx.notify());
+                        }));
+                    }
+                }
+            }
+            drop(trailing_flush);
+            if suppressed {
+                let _ = this.update(cx, |_, cx| cx.notify());
             }
         })
         .detach();
@@ -373,8 +955,96 @@ impl AppView {
         }
         settings.preset = preset;
         self.queue.update_selected_settings(settings);
+        self.target_mode = false;
         self.sync_selected_inputs(window, cx);
         self.save_queue(cx);
+        cx.notify();
+    }
+
+    fn save_current_preset(&mut self, cx: &mut Context<'_, Self>) {
+        if self.preset_saving || self.presets_load_failed || self.queue.is_locked() {
+            return;
+        }
+        let settings = self.selected_settings();
+        self.queue
+            .presets
+            .replace_profile(settings.preset, settings);
+        self.persist_presets(cx);
+    }
+
+    fn reset_preset_defaults(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.preset_saving || self.queue.is_locked() {
+            return;
+        }
+        let current = self.selected_settings();
+        let defaults = Presets::default();
+        let mut settings = defaults.settings_for(current.preset);
+        // Reset all saved recipes, while leaving this job's destination,
+        // analysis reference and target mode/budget outside the recipe alone.
+        settings.output_dir = current.output_dir;
+        settings.reference_max_image_edge_px = current.reference_max_image_edge_px;
+        settings.target_file_size_mb = current.target_file_size_mb;
+        self.queue.presets = defaults;
+        self.queue.update_selected_settings(settings);
+        self.sync_number_inputs(window, cx);
+        self.save_queue(cx);
+        self.persist_presets(cx);
+    }
+
+    fn persist_presets(&mut self, cx: &mut Context<'_, Self>) {
+        self.preset_saving = true;
+        let presets = self.queue.presets.clone();
+        let window_handle = self.input_window;
+        #[cfg(test)]
+        let fixture_path = self
+            .quick_profile_paths
+            .as_ref()
+            .map(|paths| paths.presets.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(not(test))]
+                    {
+                        presets.save_default()?;
+                    }
+                    #[cfg(test)]
+                    {
+                        let path = fixture_path.ok_or_else(|| {
+                            pdf_core::AppError::Config(
+                                "The isolated preset fixture path is unavailable.".into(),
+                            )
+                        })?;
+                        pdf_core::preset_config::write_preset_config_at(
+                            &path,
+                            &presets.to_payload(),
+                        )?;
+                    }
+                    Ok::<_, pdf_core::AppError>(presets)
+                })
+                .await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.preset_saving = false;
+                    match result {
+                        Ok(saved_presets) => {
+                            this.presets_load_failed = false;
+                            if let Some(panel) = &this.quick_profile {
+                                panel.update(cx, |panel, cx| {
+                                    panel.sync_presets(saved_presets, window, cx);
+                                });
+                            }
+                            this.push_toast(Notice::local("preset:saved", NoticeTone::Success), cx);
+                        }
+                        Err(error) => {
+                            this.report_global_error(super::notices::Notice::from(error), cx);
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -385,69 +1055,282 @@ impl AppView {
         }
     }
 
-    fn adjust_number_setting(
+    fn update_number_setting(
         &mut self,
         field: &'static str,
-        amount: i16,
+        value: f64,
         cx: &mut Context<'_, Self>,
-    ) {
-        let mut settings = self
-            .queue
-            .selected_job()
-            .map(|job| job.settings.clone())
-            .unwrap_or_else(|| self.queue.draft_settings.clone());
-        match field {
+    ) -> Option<String> {
+        if !value.is_finite() || self.queue.is_locked() {
+            return None;
+        }
+        let mut settings = self.selected_settings();
+        let display = match field {
             "quality" => {
-                settings.image_quality =
-                    (i16::from(settings.image_quality) + amount).clamp(1, 100) as u8;
-                settings.preset = Preset::Custom;
+                settings.image_quality = value.round().clamp(1.0, 100.0) as u8;
+                self.quality_invalid = false;
+                settings.image_quality.to_string()
             }
             "size-percent" => {
-                settings.max_image_size_percent = (i32::from(settings.max_image_size_percent)
-                    + i32::from(amount))
-                .clamp(5, 100) as u16;
-                settings.preset = Preset::Custom;
+                settings.max_image_size_percent = value.round().clamp(5.0, 100.0) as u16;
+                self.percent_invalid = false;
+                settings.max_image_size_percent.to_string()
             }
-            _ => return,
-        }
+            _ => return None,
+        };
+        // Manual parameter editing changes the recipe, not its preset identity.
         self.queue.update_selected_settings(settings);
         self.save_queue(cx);
+        cx.notify();
+        Some(display)
+    }
+
+    fn set_number(&mut self, field: &'static str, value: f64, cx: &mut Context<'_, Self>) {
+        let Some(display) = self.update_number_setting(field, value, cx) else {
+            return;
+        };
+        let input = match field {
+            "quality" => self.quality_input.clone(),
+            "size-percent" => self.percent_input.clone(),
+            _ => return,
+        };
+        let raw = input.read(cx).value().to_string();
+        let selected = self.queue.selected;
+        let window_handle = self.input_window;
+        let weak = cx.weak_entity();
+        // Slider callbacks intentionally need only Context. Defer the matching
+        // input update until the active window/entity borrows have been released.
+        cx.defer(move |cx| {
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.queue.selected != selected {
+                        return;
+                    }
+                    let settings = view.selected_settings();
+                    let current = match field {
+                        "quality" => settings.image_quality.to_string(),
+                        "size-percent" => settings.max_image_size_percent.to_string(),
+                        _ => return,
+                    };
+                    if current != display {
+                        return;
+                    }
+                    view.sync_number_sliders(window, cx);
+                    if raw != display && input.read(cx).value().as_ref() == raw.as_str() {
+                        input.update(cx, |input, cx| input.set_value(display, window, cx));
+                    }
+                });
+            });
+        });
+    }
+
+    fn apply_number_input(
+        &mut self,
+        field: &'static str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.queue.is_locked() {
+            return;
+        }
+        let settings = self.selected_settings();
+        let (input, minimum, invalid, committed) = match field {
+            "quality" => (
+                self.quality_input.clone(),
+                1,
+                self.quality_invalid,
+                settings.image_quality.to_string(),
+            ),
+            "size-percent" => (
+                self.percent_input.clone(),
+                5,
+                self.percent_invalid,
+                settings.max_image_size_percent.to_string(),
+            ),
+            _ => return,
+        };
+        let value = input.read(cx).value();
+        // Blur after Enter is not another browser change event. Keep the
+        // invalid appearance until an actual edit clears it.
+        if invalid && value.as_ref() == committed {
+            return;
+        }
+        let value = value
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|value| (minimum..=100).contains(value));
+        if let Some(value) = value {
+            // A successful text commit also keeps its exact draft spelling.
+            let _ = self.update_number_setting(field, f64::from(value), cx);
+            self.sync_number_sliders(window, cx);
+        } else {
+            // Vue rebinds :value after the invalid flag changes, restoring the
+            // committed number while retaining the validation border.
+            let settings = self.selected_settings();
+            let display = match field {
+                "quality" => {
+                    self.quality_invalid = true;
+                    settings.image_quality.to_string()
+                }
+                "size-percent" => {
+                    self.percent_invalid = true;
+                    settings.max_image_size_percent.to_string()
+                }
+                _ => unreachable!(),
+            };
+            input.update(cx, |input, cx| input.set_value(display, window, cx));
+            cx.notify();
+        }
+    }
+
+    fn target_size_mb(&self, cx: &App) -> Option<f64> {
+        let value = self.target_size_input.read(cx).value();
+        let value = value.trim().parse::<f64>().ok()?;
+        let mb = match self.target_unit {
+            TargetUnit::Kb => value / 1024.0,
+            TargetUnit::Mb => value,
+            TargetUnit::Gb => value * 1024.0,
+        };
+        (mb.is_finite() && (MIN_TARGET_SIZE_MB..=MAX_TARGET_SIZE_MB).contains(&mb)).then_some(mb)
+    }
+
+    fn main_target_invalid(&self, cx: &App) -> bool {
+        self.target_mode && (self.target_invalid || self.target_size_mb(cx).is_none())
+    }
+
+    fn commit_target_size(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if !self.target_mode || self.queue.is_locked() {
+            return;
+        }
+        let committed = self.selected_settings().target_file_size_mb.map(|mb| {
+            match self.target_unit {
+                TargetUnit::Kb => mb * 1024.0,
+                TargetUnit::Mb => mb,
+                TargetUnit::Gb => mb / 1024.0,
+            }
+            .to_string()
+        });
+        if self.target_invalid
+            && committed.as_deref() == Some(self.target_size_input.read(cx).value().as_ref())
+        {
+            return;
+        }
+        if self.target_size_mb(cx).is_some() {
+            self.target_invalid = false;
+            self.apply_target_size(cx);
+        } else {
+            self.target_invalid = true;
+            if let Some(mb) = self.selected_settings().target_file_size_mb {
+                let value = match self.target_unit {
+                    TargetUnit::Kb => mb * 1024.0,
+                    TargetUnit::Mb => mb,
+                    TargetUnit::Gb => mb / 1024.0,
+                };
+                self.target_size_input.update(cx, |input, cx| {
+                    input.set_value(value.to_string(), window, cx);
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn choose_target(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.queue.is_locked() {
+            return;
+        }
+        if self.target_size_input.read(cx).value().trim().is_empty() {
+            self.target_size_input
+                .update(cx, |input, cx| input.set_value("5", window, cx));
+        }
+        self.target_mode = true;
+        self.apply_target_size(cx);
+    }
+
+    fn choose_target_unit(
+        &mut self,
+        unit: TargetUnit,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.queue.is_locked() {
+            return;
+        }
+        if let Some(mb) = self.target_size_mb(cx)
+            && unit != self.target_unit
+        {
+            let value = match unit {
+                TargetUnit::Kb => mb * 1024.0,
+                TargetUnit::Mb => mb,
+                TargetUnit::Gb => mb / 1024.0,
+            };
+            self.target_unit = unit;
+            self.target_invalid = false;
+            self.target_size_input.update(cx, |input, cx| {
+                input.set_value(value.to_string(), window, cx)
+            });
+        }
+        // Unit selection changes only presentation. The committed Settings
+        // budget, invalid raw text, and same-unit spelling all stay untouched.
         cx.notify();
     }
 
     fn apply_target_size(&mut self, cx: &mut Context<'_, Self>) {
-        let value = self.target_size_input.read(cx).value().to_string();
-        let target = value.trim().parse::<f64>().ok();
-        let mut settings = self
-            .queue
-            .selected_job()
-            .map(|job| job.settings.clone())
-            .unwrap_or_else(|| self.queue.draft_settings.clone());
-        settings.target_file_size_mb = target;
+        if !self.target_mode || self.queue.is_locked() {
+            return;
+        }
+        if let Some(target) = self.target_size_mb(cx) {
+            let mut settings = self.selected_settings();
+            settings.target_file_size_mb = Some(target);
+            self.queue.update_selected_settings(settings);
+            self.save_queue(cx);
+        }
+        cx.notify();
+    }
+
+    fn set_color_mode(&mut self, mode: ColorMode, cx: &mut Context<'_, Self>) {
+        if self.queue.is_locked() {
+            return;
+        }
+        let mut settings = self.selected_settings();
+        (settings.grayscale, settings.bilevel_codec) = match mode {
+            ColorMode::Color => (false, BilevelCodec::CcittG4),
+            ColorMode::Gray => (true, BilevelCodec::Jpeg),
+            ColorMode::BlackWhite => (true, BilevelCodec::CcittG4),
+        };
         self.queue.update_selected_settings(settings);
         self.save_queue(cx);
         cx.notify();
     }
 
-    fn apply_output_dir(&mut self, cx: &mut Context<'_, Self>) {
-        let value = self.output_dir_input.read(cx).value().to_string();
-        let mut settings = self
-            .queue
-            .selected_job()
-            .map(|job| job.settings.clone())
-            .unwrap_or_else(|| self.queue.draft_settings.clone());
-        settings.output_dir = Some(value);
-        self.queue.update_selected_settings(settings.clone());
-        if let Some(id) = self.queue.selected
-            && let Some(job) = self.queue.find_mut(id)
-        {
-            job.recommended_settings.output_dir = settings.output_dir;
+    pub(super) fn password_prompt(&self) -> Option<(JobId, u64, bool, String)> {
+        let job = self.queue.selected_job()?;
+        let error = job.error.as_ref()?;
+        let wrong = match error.code.as_str() {
+            "error.passwordRequired" => false,
+            "error.wrongPassword" => true,
+            _ => return None,
+        };
+        if self.dismissed_password == Some((job.id, job.run_token)) {
+            return None;
         }
-        self.save_queue(cx);
+        Some((job.id, job.run_token, wrong, job.file_name.clone()))
+    }
+
+    fn dismiss_password(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some((id, token, _, _)) = self.password_prompt() {
+            self.dismissed_password = Some((id, token));
+        }
+        self.password_for = None;
         cx.notify();
     }
 
     fn submit_password(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.queue.is_locked() {
+            self.push_toast(Notice::local("queue:locked", NoticeTone::Warning), cx);
+            cx.notify();
+            return;
+        }
         let Some(id) = self.queue.selected else {
             return;
         };
@@ -455,6 +1338,8 @@ impl AppView {
         if !self.queue.submit_password(id, password) {
             return;
         }
+        self.dismissed_password = None;
+        self.password_for = None;
         self.password_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.scheduler.queue_analysis(id);
@@ -463,6 +1348,10 @@ impl AppView {
     }
 
     fn browse_output_dir(&mut self, cx: &mut Context<'_, Self>) {
+        if self.queue.is_locked() {
+            return;
+        }
+        let target_job = self.queue.selected;
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -473,27 +1362,54 @@ impl AppView {
             let Ok(result) = picked.await else { return };
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Some(mut paths)) => {
-                    if let Some(path) = paths.pop() {
-                        let mut settings = this
-                            .queue
-                            .selected_job()
-                            .map(|job| job.settings.clone())
-                            .unwrap_or_else(|| this.queue.draft_settings.clone());
-                        settings.output_dir = Some(path.to_string_lossy().into_owned());
-                        this.queue.update_selected_settings(settings.clone());
-                        if let Some(id) = this.queue.selected
-                            && let Some(job) = this.queue.find_mut(id)
-                        {
-                            job.recommended_settings.output_dir = settings.output_dir;
-                        }
-                        this.save_queue(cx);
-                        cx.notify();
+                    if this.queue.is_locked() {
+                        return;
                     }
+                    let Some(path) = paths.pop() else {
+                        return;
+                    };
+                    let output_dir = Some(path.to_string_lossy().into_owned());
+                    let synced_value = match target_job {
+                        Some(id) => {
+                            let Some(job) = this.queue.find_mut(id) else {
+                                return;
+                            };
+                            let mut settings = job.settings.clone();
+                            settings.output_dir = output_dir;
+                            let settings = settings.normalize();
+                            job.recommended_settings.output_dir = settings.output_dir.clone();
+                            let display = settings.output_dir.clone().unwrap_or_default();
+                            job.settings = settings;
+                            (this.queue.selected == Some(id)).then_some(display)
+                        }
+                        None => {
+                            let mut settings = this.queue.draft_settings.clone();
+                            settings.output_dir = output_dir;
+                            let settings = settings.normalize();
+                            let display = settings.output_dir.clone().unwrap_or_default();
+                            this.queue.draft_settings = settings;
+                            this.queue.selected.is_none().then_some(display)
+                        }
+                    };
+                    if let Some(value) = synced_value {
+                        let window_handle = this.input_window;
+                        let input = this.output_dir_input.clone();
+                        cx.defer(move |cx| {
+                            let _ = cx.update_window(window_handle, |_, window, cx| {
+                                input.update(cx, |input, cx| input.set_value(value, window, cx));
+                            });
+                        });
+                    }
+                    this.save_queue(cx);
+                    cx.notify();
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    this.last_error = Some(format!("directory picker: {error:#}"));
-                    cx.notify();
+                    this.report_global_error(
+                        Notice::detail(format!("{error:#}"))
+                            .with_context(NoticeContext::DirectoryPicker),
+                        cx,
+                    );
                 }
             });
         })
@@ -507,10 +1423,95 @@ impl AppView {
         }
     }
 
+    fn open_context_menu(
+        &mut self,
+        id: JobId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let has_output = self.queue.find(id).is_some_and(|job| {
+            job.status == JobStatus::Success
+                && job.result.as_ref().is_some_and(|result| {
+                    result.output_was_smaller && !result.output_path.is_empty()
+                })
+        });
+        if !has_output {
+            self.close_context_menu(window, cx);
+            return;
+        }
+        self.select_job(id, window, cx);
+        self.context_menu = Some((id, position));
+        self.context_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some((id, _)) = self.context_menu.take() else {
+            return;
+        };
+        if let Some(focus) = self.row_focus.get(&id) {
+            focus.focus(window, cx);
+        } else {
+            window.blur(cx);
+        }
+        cx.notify();
+    }
+
     fn dismiss_toast(&mut self, id: u64, cx: &mut Context<'_, Self>) {
         if self.toasts.dismiss(id) {
+            self.schedule_toast_expiry(cx);
             cx.notify();
         }
+    }
+
+    fn open_output(&mut self, id: JobId, reveal: bool, cx: &mut Context<'_, Self>) {
+        let Some(path) = self
+            .queue
+            .find(id)
+            .and_then(|job| job.result.as_ref())
+            .filter(|result| result.output_was_smaller && !result.output_path.is_empty())
+            .map(|result| PathBuf::from(&result.output_path))
+        else {
+            return;
+        };
+        let canonical = match if reveal {
+            self.outputs.resolve_reveal(&path)
+        } else {
+            self.outputs.resolve_open(&path)
+        } {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                self.push_toast(super::notices::Notice::from(error), cx);
+                cx.notify();
+                return;
+            }
+        };
+        #[cfg(test)]
+        let custom_opener = self.output_opener.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(test)]
+                    if let Some(opener) = custom_opener {
+                        return opener(&canonical, reveal);
+                    }
+                    if reveal {
+                        SessionOutputs::reveal_resolved(&canonical)
+                    } else {
+                        SessionOutputs::open_resolved(&canonical)
+                    }
+                })
+                .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.push_toast(super::notices::Notice::from(error), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn set_bool_setting(&mut self, name: &'static str, value: bool, cx: &mut Context<'_, Self>) {
@@ -551,8 +1552,24 @@ impl AppView {
         self.set_bool_setting(name, value, cx);
     }
 
-    fn remove_job(&mut self, id: JobId, cx: &mut Context<'_, Self>) {
+    fn remove_job(&mut self, id: JobId, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.queue.remove(id) == QueueMutation::Changed {
+            self.scheduler.cancel_job(id);
+            self.compression_targets.retain(|target| *target != id);
+            self.row_focus.remove(&id);
+            if self.context_menu.is_some_and(|(menu_id, _)| menu_id == id) {
+                self.context_menu = None;
+            }
+            if self.password_for.is_some_and(|(pw_id, _)| pw_id == id) {
+                self.password_for = None;
+            }
+            if self
+                .dismissed_password
+                .is_some_and(|(pw_id, _)| pw_id == id)
+            {
+                self.dismissed_password = None;
+            }
+            self.sync_selected_inputs(window, cx);
             self.save_queue(cx);
             cx.notify();
         }
@@ -569,14 +1586,17 @@ impl AppView {
     }
 
     fn start_pending_compression(&mut self, cx: &mut Context<'_, Self>) {
-        if self.scheduler.cancellation_in_flight() || self.analysis_running {
+        if self.scheduler.cancellation_in_flight()
+            || self.analysis_running
+            || self.analysis_workers > 0
+        {
             return;
         }
         if !self.scheduler.compression_running() {
             if self.queue.is_locked() || self.compression_targets.is_empty() {
                 return;
             }
-            // Drain all serialized analysis work before starting workers.
+            // Drain all pending analysis work before starting compression workers.
             // Jobs without prior analysis are queued here, matching the web
             // shell's per-worker analyze-on-demand behavior at the boundary.
             let needs_analysis: Vec<JobId> = self
@@ -605,6 +1625,7 @@ impl AppView {
                 std::thread::available_parallelism().map_or(4, usize::from),
             );
         }
+        let previous_selected = self.queue.selected;
         while self.compression_workers < self.compression_limit {
             let Some(id) = self.compression_targets.pop_front() else {
                 break;
@@ -641,36 +1662,39 @@ impl AppView {
                     this.scheduler.unregister_token(id, &cancel);
                     this.compression_workers = this.compression_workers.saturating_sub(1);
                     if this.scheduler.cancellation_in_flight() {
-                        this.finish_cancel_if_idle();
+                        this.finish_cancel_if_idle(cx);
                     } else {
                         match result {
                             Ok(result) => {
                                 let notes = result.notices.clone();
-                                this.queue.finish_compression(id, token, &path, result);
+                                let output_path = result.output_path.clone();
+                                let has_output =
+                                    result.output_was_smaller && !output_path.is_empty();
+                                let accepted =
+                                    this.queue.finish_compression(id, token, &path, result);
+                                if accepted && has_output {
+                                    this.outputs.register(output_path);
+                                }
                                 for note in notes {
                                     if matches!(note.level.as_str(), "warning" | "danger") {
-                                        this.toasts.push(note.into());
+                                        this.push_toast(note.into(), cx);
                                     }
                                 }
-                                if let Some(job) = this.queue.find(id)
-                                    && job.result.as_ref().is_some_and(|result| !result.output_was_smaller)
-                                {
-                                    this.toasts.push(super::notices::Notice::from(pdf_core::AppError::Config("The original is already smaller; no output was written.".into())));
+                                if accepted && scanned {
+                                    this.push_toast(
+                                        Notice::local("scan:pipeline", NoticeTone::Neutral),
+                                        cx,
+                                    );
                                 }
                             }
                             Err(error) => {
-                                let notice = super::notices::Notice::from_error(&error);
-                                this.toasts.push(notice);
-                                this.queue.fail(id, token, &path, error);
+                                if this.queue.fail(id, token, &path, error)
+                                    && let Some(error) =
+                                        this.queue.find(id).and_then(|job| job.error.clone())
+                                {
+                                    this.push_toast(error.into(), cx);
+                                }
                             }
-                        }
-                        if scanned {
-                            this.toasts.push(super::notices::Notice {
-                                code: "scan:pipeline".into(),
-                                tone: super::notices::NoticeTone::Neutral,
-                                values: Default::default(),
-                                fallback: "Scan-heavy document: image and stream optimization are enabled.".into(),
-                            });
                         }
                         this.start_pending_compression(cx);
                     }
@@ -680,16 +1704,23 @@ impl AppView {
             })
             .detach();
         }
+        if self.queue.selected != previous_selected {
+            self.defer_sync_selected_inputs(cx);
+        }
         if self.compression_workers == 0 && self.compression_targets.is_empty() {
             self.scheduler.finish_compression();
             self.queue.compression_running = false;
             self.compression_limit = 0;
+            self.drain_external_paths(cx);
         }
         cx.notify();
     }
 
     fn cancel(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.analysis_running && !self.scheduler.compression_running() {
+        if !self.analysis_running
+            && self.analysis_workers == 0
+            && !self.scheduler.compression_running()
+        {
             return;
         }
         self.scheduler.begin_cancel();
@@ -697,532 +1728,53 @@ impl AppView {
         self.queue.cancellation_in_flight = true;
         self.queue.cancel_running_jobs();
         cx.notify();
-        self.finish_cancel_if_idle();
+        self.finish_cancel_if_idle(cx);
     }
 
-    fn finish_cancel_if_idle(&mut self) {
+    fn finish_cancel_if_idle(&mut self, cx: &mut Context<'_, Self>) {
         if self.scheduler.cancellation_in_flight()
-            && !self.analysis_running
+            && self.analysis_workers == 0
             && self.compression_workers == 0
         {
             self.scheduler.finish_cancel();
+            self.analysis_running = false;
             self.queue.cancellation_in_flight = false;
             self.queue.compression_running = false;
             self.compression_limit = 0;
+            self.drain_external_paths(cx);
         }
     }
+}
 
-    fn render_job(&self, id: JobId, cx: &Context<'_, Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let Some(job) = self.queue.find(id) else {
-            return div().into_any_element();
-        };
-        let selected = self.queue.selected == Some(id);
-        let file_name = job.file_name.clone();
-        let status = format!("{:?}", job.status);
-        let progress = format!(
-            "{} · {:.0}%",
-            job.progress.phase.as_str(),
-            job.progress.percent
-        );
-        let detail = job
-            .error
-            .as_ref()
-            .map(|error| error.fallback.clone())
-            .unwrap_or(progress);
-        h_flex()
-            .id(("job", id.0))
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .p_3()
-            .rounded(px(8.))
-            .bg(if selected {
-                theme.accent
-            } else {
-                theme.secondary
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_job(id, window, cx);
-            }))
-            .child(
-                v_flex().flex_1().child(file_name).child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(detail),
-                ),
-            )
-            .child(div().text_xs().child(status))
-            .child(
-                Button::new(("remove", id.0))
-                    .label(locale::text(Text::Remove))
-                    .disabled(self.queue.is_locked())
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove_job(id, cx))),
-            )
-            .into_any_element()
-    }
-
-    fn render_toasts(&self, cx: &Context<'_, Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let rows = self.toasts.items().iter().map(|toast| {
-            let id = toast.id;
-            let tone = match toast.notice.tone {
-                super::notices::NoticeTone::Warning => theme.warning,
-                super::notices::NoticeTone::Success => theme.success,
-                super::notices::NoticeTone::Danger => theme.danger,
-                super::notices::NoticeTone::Neutral => theme.muted_foreground,
-            };
-            h_flex()
-                .id(("toast", id))
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .p_2()
-                .rounded(px(8.))
-                .bg(theme.secondary)
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(tone)
-                        .child(toast.notice.fallback.clone()),
-                )
-                .child(
-                    Button::new(("dismiss-toast", id))
-                        .label(locale::text(Text::Dismiss))
-                        .on_click(cx.listener(move |this, _, _, cx| this.dismiss_toast(id, cx))),
-                )
-        });
-        v_flex().w_full().gap_1().children(rows)
-    }
-
-    fn render_status(&self, cx: &Context<'_, Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        if let Some(error) = &self.last_error {
-            return div()
-                .text_sm()
-                .text_color(theme.danger)
-                .child(error.clone())
-                .into_any_element();
-        }
-        let selected = self.queue.selected_job();
-        let text = selected.map_or_else(
-            || "Add PDF files to begin.".to_owned(),
-            |job| match job.status {
-                JobStatus::Success => job.result.as_ref().map_or_else(
-                    || "Compression finished.".into(),
-                    |result| {
-                        if result.output_path.is_empty() {
-                            "The original is already smaller; no output was written.".into()
-                        } else {
-                            format!(
-                                "Saved {:.1}% to {}",
-                                result.savings_percent, result.output_path
-                            )
-                        }
-                    },
-                ),
-                _ => job.analysis.as_ref().map_or_else(
-                    || "Ready to analyze.".into(),
-                    |analysis| {
-                        format!(
-                            "{} pages · {} images · {} · recommended {}",
-                            analysis.page_count,
-                            analysis.image_object_count,
-                            analysis.document_kind,
-                            analysis.recommended_preset
-                        )
-                    },
-                ),
-            },
-        );
-        div()
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .child(text)
-            .into_any_element()
+fn effective_theme_mode(
+    preference: ThemePreference,
+    appearance: gpui::WindowAppearance,
+) -> gpui_component::theme::ThemeMode {
+    use gpui_component::theme::ThemeMode;
+    match preference {
+        ThemePreference::System => appearance.into(),
+        ThemePreference::Light => ThemeMode::Light,
+        ThemePreference::Dark => ThemeMode::Dark,
     }
 }
 
 fn apply_preferences(preferences: &Preferences, window: Option<&mut Window>, cx: &mut App) {
-    use gpui_component::theme::{Theme, ThemeMode};
-
-    match preferences.theme {
-        ThemePreference::System => Theme::sync_system_appearance(window, cx),
-        ThemePreference::Light => Theme::change(ThemeMode::Light, window, cx),
-        ThemePreference::Dark => Theme::change(ThemeMode::Dark, window, cx),
-    }
+    use gpui_component::theme::Theme;
+    let appearance = window
+        .as_ref()
+        .map(|window| window.appearance())
+        .unwrap_or_else(|| cx.window_appearance());
+    Theme::change(
+        effective_theme_mode(preferences.theme, appearance),
+        window,
+        cx,
+    );
     locale::set_locale(preferences.locale);
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let locked = self.queue.is_locked() || self.scheduler.cancellation_in_flight();
-        let running = self.analysis_running || self.scheduler.compression_running();
-        let ids: Vec<JobId> = self.queue.jobs.iter().map(|job| job.id).collect();
-        let rows: Vec<_> = ids.into_iter().map(|id| self.render_job(id, cx)).collect();
-        let has_selected = self.queue.selected_job().is_some();
-        let many_jobs = self.queue.jobs.len() > 1;
-        let needs_password = self.queue.selected_needs_password();
-        let progress_value = self
-            .queue
-            .selected_job()
-            .map_or(0.0, |job| job.progress.percent);
-        let selected_settings = self
-            .queue
-            .selected_job()
-            .map(|job| job.settings.clone())
-            .unwrap_or_else(|| self.queue.draft_settings.clone());
-        let text = |id: Text| locale::text(id);
-        let state = |value: bool| text(if value { Text::On } else { Text::Off });
-        let setting_label = |id: Text, value: bool| text(id).replace("%{state}", &state(value));
-        v_flex()
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
-                TitleBar::new().child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(text(Text::Title)),
-                ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .m_4()
-                    .p_5()
-                    .gap_3()
-                    .rounded(px(16.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .drag_over::<ExternalPaths>(|style, _, _, cx| {
-                        style.border_color(cx.theme().primary)
-                    })
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        this.add_paths(paths.paths().to_vec(), cx)
-                    }))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("browse")
-                                    .label(text(Text::AddPdfs))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| this.browse(cx))),
-                            )
-                            .child(
-                                Button::new("compress-selected")
-                                    .primary()
-                                    .label(text(Text::CompressSelected))
-                                    .disabled(
-                                        locked
-                                            || self.queue.selected_compression_target().is_empty(),
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.compress_selected(cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("compress-all")
-                                    .label(text(Text::CompressPending))
-                                    .disabled(
-                                        locked
-                                            || self.queue.pending_compression_targets().is_empty(),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| this.compress_all(cx))),
-                            )
-                            .child(
-                                Button::new("cancel")
-                                    .danger()
-                                    .label(text(Text::Cancel))
-                                    .disabled(!running)
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("preset-conservative")
-                                    .label(text(Text::Conservative))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_preset(Preset::Conservative, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("preset-balanced")
-                                    .label(text(Text::Balanced))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_preset(Preset::Balanced, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("preset-maximum")
-                                    .label(text(Text::Maximum))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_preset(Preset::Maximum, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("preset-custom")
-                                    .label(text(Text::Custom))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_preset(Preset::Custom, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("apply-all-settings")
-                                    .label(text(Text::ApplyToAll))
-                                    .disabled(locked || !has_selected || !many_jobs)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.apply_settings_to_all(cx)
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("theme-system")
-                                    .label(text(Text::SystemTheme))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_theme(ThemePreference::System, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("theme-light")
-                                    .label(text(Text::Light))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_theme(ThemePreference::Light, cx)
-                                    })),
-                            )
-                            .child(Button::new("theme-dark").label(text(Text::Dark)).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_theme(ThemePreference::Dark, cx)
-                                }),
-                            ))
-                            .child(
-                                Button::new("locale-system")
-                                    .label(text(Text::SystemLanguage))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_locale(LocalePreference::System, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("locale-en")
-                                    .label(text(Text::English))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_locale(LocalePreference::English, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("locale-zh-cn")
-                                    .label(text(Text::Chinese))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_locale(LocalePreference::ChineseSimplified, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Input::new(&self.output_dir_input)
-                                    .id("output-dir")
-                                    .w(px(300.)),
-                            )
-                            .child(
-                                Button::new("browse-output-dir")
-                                    .label(text(Text::ChooseFolder))
-                                    .disabled(locked)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.browse_output_dir(cx)),
-                                    ),
-                            )
-                            .child(
-                                Input::new(&self.target_size_input)
-                                    .id("target-size-mb")
-                                    .w(px(120.)),
-                            )
-                            .child(
-                                Button::new("apply-output-dir")
-                                    .label(text(Text::ApplyDirectory))
-                                    .disabled(locked)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.apply_output_dir(cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("apply-target-size")
-                                    .label(text(Text::ApplyTarget))
-                                    .disabled(locked)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.apply_target_size(cx)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("quality-down")
-                                    .label("−")
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.adjust_number_setting("quality", -1, cx)
-                                    })),
-                            )
-                            .child(div().text_sm().child(
-                                text(Text::Quality).replace(
-                                    "%{value}",
-                                    &selected_settings.image_quality.to_string(),
-                                ),
-                            ))
-                            .child(
-                                Button::new("quality-up")
-                                    .label("+")
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.adjust_number_setting("quality", 1, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("size-percent-down")
-                                    .label("− size")
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.adjust_number_setting("size-percent", -1, cx)
-                                    })),
-                            )
-                            .child(div().text_sm().child(text(Text::MaxEdge).replace(
-                                "%{value}",
-                                &selected_settings.max_image_size_percent.to_string(),
-                            )))
-                            .child(
-                                Button::new("size-percent-up")
-                                    .label("+ size")
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.adjust_number_setting("size-percent", 1, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("toggle-optimize-images")
-                                    .label(setting_label(
-                                        Text::Images,
-                                        selected_settings.optimize_images,
-                                    ))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_bool_setting("optimize-images", cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("toggle-compress-streams")
-                                    .label(setting_label(
-                                        Text::Streams,
-                                        selected_settings.compress_streams,
-                                    ))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_bool_setting("compress-streams", cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("toggle-strip-metadata")
-                                    .label(setting_label(
-                                        Text::StripMetadata,
-                                        selected_settings.strip_metadata,
-                                    ))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_bool_setting("strip-metadata", cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("toggle-grayscale")
-                                    .label(setting_label(
-                                        Text::Grayscale,
-                                        selected_settings.grayscale,
-                                    ))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_bool_setting("grayscale", cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("toggle-subset-fonts")
-                                    .label(setting_label(
-                                        Text::SubsetFonts,
-                                        selected_settings.subset_fonts,
-                                    ))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_bool_setting("subset-fonts", cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("toggle-cmyk")
-                                    .label(setting_label(
-                                        Text::Cmyk,
-                                        selected_settings.cmyk_conversion,
-                                    ))
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_bool_setting("cmyk-conversion", cx)
-                                    })),
-                            ),
-                    )
-                    .child(Progress::new("progress").value(progress_value))
-                    .when(needs_password, |root| {
-                        root.child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Input::new(&self.password_input)
-                                        .id("password")
-                                        .content_type(InputContentType::Password)
-                                        .w(px(240.)),
-                                )
-                                .child(
-                                    Button::new("submit-password")
-                                        .primary()
-                                        .label(text(Text::RetryAnalysis))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_password(window, cx)
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(self.render_status(cx))
-                    .child(self.render_toasts(cx))
-                    .child(
-                        v_flex()
-                            .id("queue")
-                            .flex_1()
-                            .min_h(px(0.))
-                            .gap_2()
-                            .overflow_y_scroll()
-                            .children(rows),
-                    ),
-            )
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.render_shell(window, cx)
     }
 }
 
@@ -1238,113 +1790,5 @@ pub fn main_window_options(cx: &mut App) -> WindowOptions {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::{TestAppContext, point};
-
-    fn open(cx: &mut TestAppContext) -> Entity<AppView> {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            let bounds = Bounds {
-                origin: point(px(0.), px(0.)),
-                size: size(px(1200.), px(860.)),
-            };
-            let (_, view) = gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..TitleBar::window_options()
-                },
-                cx,
-                |window, cx| AppView::build_with_state_path(window, cx, None),
-            )
-            .expect("open headless app window");
-            view
-        })
-    }
-
-    fn wait_until(
-        cx: &mut TestAppContext,
-        view: &Entity<AppView>,
-        mut ready: impl FnMut(&AppView) -> bool,
-    ) {
-        for _ in 0..1_000 {
-            cx.run_until_parked();
-            if cx.update(|cx| ready(view.read(cx))) {
-                return;
-            }
-            cx.executor().advance_clock(Duration::from_millis(10));
-        }
-        panic!("timed out waiting for app state");
-    }
-
-    fn fixture(dir: &tempfile::TempDir, name: &str) -> PathBuf {
-        let path = dir.path().join(name);
-        std::fs::write(&path, pdf_core::testutil::jpeg_page_pdf_bytes(600, 400, 88))
-            .expect("write PDF fixture");
-        path
-    }
-
-    #[gpui::test]
-    fn app_state_serializes_analysis_then_compresses_pending_jobs(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let first = fixture(&dir, "first.pdf");
-        let second = fixture(&dir, "second.pdf");
-        let view = open(cx);
-        cx.update(|cx| {
-            view.update(cx, |view, cx| {
-                let (_, ids) = view.queue.add_paths([first, second], &[]);
-                for id in ids {
-                    view.scheduler.queue_analysis(id);
-                }
-                view.start_next_analysis(cx);
-            });
-        });
-
-        wait_until(cx, &view, |view| {
-            view.queue
-                .jobs
-                .iter()
-                .all(|job| job.status == JobStatus::Ready)
-        });
-
-        cx.update(|cx| {
-            view.update(cx, |view, cx| {
-                view.compression_targets = view.queue.pending_compression_targets().into();
-                view.start_pending_compression(cx);
-            });
-        });
-        wait_until(cx, &view, |view| {
-            view.queue
-                .jobs
-                .iter()
-                .all(|job| job.status == JobStatus::Success)
-                && !view.scheduler.compression_running()
-        });
-
-        cx.update(|cx| {
-            let view = view.read(cx);
-            assert_eq!(view.queue.jobs.len(), 2);
-            assert!(view.queue.jobs.iter().all(|job| job.result.is_some()));
-        });
-    }
-
-    #[gpui::test]
-    fn cancel_before_analysis_worker_starts_is_honoured(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = fixture(&dir, "cancel.pdf");
-        let view = open(cx);
-        cx.update(|cx| {
-            view.update(cx, |view, cx| {
-                let (_, ids) = view.queue.add_paths([path], &[]);
-                view.scheduler.queue_analysis(ids[0]);
-                view.start_next_analysis(cx);
-                view.cancel(cx);
-            });
-        });
-
-        wait_until(cx, &view, |view| {
-            !view.scheduler.cancellation_in_flight()
-                && view.queue.jobs[0].status == JobStatus::Selected
-        });
-    }
-}
+#[path = "view/view_tests.rs"]
+mod tests;

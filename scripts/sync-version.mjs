@@ -1,84 +1,132 @@
 /**
- * Single source of truth for the app version: package.json.
- * 在 package.json 中更新版本后运行此脚本，将版本同步到
- * src-tauri/tauri.conf.json 和 src-tauri/Cargo.toml。
- *
- * Usage: pnpm run sync-version
+ * package.json is the only manually edited application version.
+ * Sync native workspace members and Android, or check without writing.
+ * Usage: node scripts/sync-version.mjs [--check] [--tag v1.0.0]
  */
 import { readFileSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const packageJson = JSON.parse(readFileSync('package.json', 'utf8'))
-const version = packageJson.version
+export const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const members = [
+  ['pdf-core', 'crates/pdf-core/Cargo.toml'],
+  ['pdf-core-ffi', 'crates/pdf-core-ffi/Cargo.toml'],
+  ['pdf-compressor-gui', 'crates/pdf-compressor-gui/Cargo.toml'],
+  ['xtask', 'xtask/Cargo.toml'],
+]
 
-if (!/^\d+\.\d+\.\d+(-[\w.]+)?$/.test(version)) {
-  throw new Error(`Invalid version in package.json: ${version}`)
+export function validVersion(version) {
+  if (typeof version !== 'string') return false
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(version)
+  if (!match || !match.slice(1, 4).every((part) => /^(0|[1-9]\d*)$/.test(part))) return false
+  const prerelease = match[4]?.split('.') ?? []
+  const build = match[5]?.split('.') ?? []
+  return prerelease.every((part) => part && (!/^\d+$/.test(part) || /^(0|[1-9]\d*)$/.test(part)))
+    && build.every((part) => part)
 }
 
-// --- tauri.conf.json ---
-const tauriConfPath = 'src-tauri/tauri.conf.json'
-const tauriConf = JSON.parse(readFileSync(tauriConfPath, 'utf8'))
-if (tauriConf.version !== version) {
-  tauriConf.version = version
-  writeFileSync(tauriConfPath, `${JSON.stringify(tauriConf, null, 2)}\n`)
-  console.log(`${tauriConfPath}: version -> ${version}`)
-} else {
-  console.log(`${tauriConfPath}: already at ${version}`)
-}
-
-// --- Cargo.toml of every workspace crate (only the [package] version line) ---
-for (const cargoPath of [
-  'src-tauri/Cargo.toml',
-  'crates/pdf-core/Cargo.toml',
-  'crates/pdf-core-ffi/Cargo.toml',
-]) {
-  const cargo = readFileSync(cargoPath, 'utf8')
-  const cargoPattern = /^version = ".*"$/m
-  if (!cargoPattern.test(cargo)) {
-    throw new Error(`No version line found in ${cargoPath}`)
+function packageVersion(text, version, file) {
+  const section = /^\[package\][^\n]*\n[\s\S]*?(?=^\[|$(?![\s\S]))/m.exec(text)
+  if (!section || !/^version[ \t]*=[ \t]*"[^"]+"/m.test(section[0])) {
+    throw new Error(`No explicit [package] version in ${file}`)
   }
-  const updatedCargo = cargo.replace(cargoPattern, `version = "${version}"`)
-  if (updatedCargo !== cargo) {
-    writeFileSync(cargoPath, updatedCargo)
-    console.log(`${cargoPath}: version -> ${version}`)
-  } else {
-    console.log(`${cargoPath}: already at ${version}`)
-  }
-}
-
-// --- Cargo.lock (workspace members: no checksum, only the version line of
-// each member's [[package]] block changes; mirrors what the next cargo
-// invocation would write) ---
-const lockPath = 'Cargo.lock'
-const lock = readFileSync(lockPath, 'utf8')
-let updatedLock = lock
-for (const crate of ['pdf-core', 'pdf-core-ffi', 'app']) {
-  const blockPattern = new RegExp(
-    `(\\[\\[package\\]\\]\\nname = "${crate}"\\nversion = ")[^"]+(")`,
+  const updated = section[0].replace(
+    /^(version[ \t]*=[ \t]*")[^"]+("[^\r\n]*)/m,
+    (_, prefix, suffix) => `${prefix}${version}${suffix}`,
   )
-  if (!blockPattern.test(updatedLock)) {
-    throw new Error(`No [[package]] block for ${crate} found in ${lockPath}`)
-  }
-  updatedLock = updatedLock.replace(blockPattern, `$1${version}$2`)
-}
-if (updatedLock !== lock) {
-  writeFileSync(lockPath, updatedLock)
-  console.log(`${lockPath}: pdf-core, pdf-core-ffi, app -> ${version}`)
-} else {
-  console.log(`${lockPath}: already at ${version}`)
+  return text.slice(0, section.index) + updated + text.slice(section.index + section[0].length)
 }
 
-// --- android/app/build.gradle.kts (versionName tracks the repo version;
-// versionCode stays manually bumped per release) ---
-const gradlePath = 'android/app/build.gradle.kts'
-const gradle = readFileSync(gradlePath, 'utf8')
-const gradlePattern = /^(\s*)versionName = ".*"$/m
-if (!gradlePattern.test(gradle)) {
-  throw new Error(`No versionName line found in ${gradlePath}`)
+function lockedVersions(text, version, names = members.map(([name]) => name)) {
+  const found = new Set()
+  const updated = text.replace(/\[\[package\]\][\s\S]*?(?=\n\[\[package\]\]|$(?![\s\S]))/gm, (block) => {
+    if (/^source[ \t]*=/m.test(block)) return block
+    const name = /^name[ \t]*=[ \t]*"([^"]+)"/m.exec(block)?.[1]
+    if (!names.includes(name)) return block
+    if (found.has(name) || !/^version[ \t]*=[ \t]*"[^"]+"/m.test(block)) {
+      throw new Error(`Invalid workspace package block for ${name} in Cargo.lock`)
+    }
+    found.add(name)
+    return block.replace(
+      /^(version[ \t]*=[ \t]*")[^"]+("[^\r\n]*)/m,
+      (_, prefix, suffix) => `${prefix}${version}${suffix}`,
+    )
+  })
+  for (const name of names) {
+    if (!found.has(name)) throw new Error(`No workspace package block for ${name} in Cargo.lock`)
+  }
+  return updated
 }
-const updatedGradle = gradle.replace(gradlePattern, `$1versionName = "${version}"`)
-if (updatedGradle !== gradle) {
-  writeFileSync(gradlePath, updatedGradle)
-  console.log(`${gradlePath}: versionName -> ${version}`)
-} else {
-  console.log(`${gradlePath}: versionName already at ${version}`)
+
+export function versionUpdates(root, tag) {
+  const read = (file) => readFileSync(resolve(root, file), 'utf8')
+  const version = JSON.parse(read('package.json')).version
+  if (!validVersion(version)) throw new Error(`Invalid version in package.json: ${version}`)
+  if (tag !== undefined && tag !== `v${version}`) {
+    throw new Error(`Tag ${tag} does not match package.json version ${version}`)
+  }
+
+  // Preflight every target before any write, including the lock and Android.
+  const updates = members.map(([, file]) => {
+    const original = read(file)
+    return { file, original, updated: packageVersion(original, version, file) }
+  })
+  const lock = read('Cargo.lock')
+  updates.push({ file: 'Cargo.lock', original: lock, updated: lockedVersions(lock, version) })
+  const fuzzFile = 'crates/pdf-core/fuzz/Cargo.lock'
+  const fuzzLock = read(fuzzFile)
+  updates.push({ file: fuzzFile, original: fuzzLock, updated: lockedVersions(fuzzLock, version, ['pdf-core']) })
+  const gradleFile = 'android/app/build.gradle.kts'
+  const gradle = read(gradleFile)
+  if (!/^\s*versionName[ \t]*=[ \t]*"[^"]+"/m.test(gradle)) {
+    throw new Error(`No versionName in ${gradleFile}`)
+  }
+  const updatedGradle = gradle.replace(
+    /^(\s*versionName[ \t]*=[ \t]*")[^"]+("[^\r\n]*)/m,
+    (_, prefix, suffix) => `${prefix}${version}${suffix}`,
+  )
+  updates.push({ file: gradleFile, original: gradle, updated: updatedGradle })
+  return { version, updates }
+}
+
+export function run(args = process.argv.slice(2)) {
+  let root = repositoryRoot
+  let check = false
+  let tag
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index]
+    if (argument === '--check') check = true
+    else if (argument === '--root' || argument === '--tag') {
+      const value = args[++index]
+      if (!value || value.startsWith('--')) throw new Error(`Missing value for ${argument}`)
+      if (argument === '--root') root = resolve(value)
+      else tag = value
+    } else throw new Error(`Unknown argument: ${argument}`)
+  }
+
+  const { version, updates } = versionUpdates(root, tag)
+  const changed = updates.filter(({ original, updated }) => original !== updated)
+  if (check) {
+    if (changed.length) {
+      for (const { file } of changed) console.error(`Version drift: ${file} (expected ${version})`)
+      return 1
+    }
+    console.log(`All native and Android versions agree on ${version}.`)
+    return 0
+  }
+  for (const { file, updated } of changed) {
+    writeFileSync(resolve(root, file), updated)
+    console.log(`${file}: version -> ${version}`)
+  }
+  if (!changed.length) console.log(`All native and Android versions already agree on ${version}.`)
+  return 0
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    process.exitCode = run()
+  } catch (error) {
+    console.error(error.message)
+    process.exitCode = 1
+  }
 }

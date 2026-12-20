@@ -1,68 +1,62 @@
-# 1.0 开发与验收计划（2026-10-02）
+# 1.0 原生桌面迁移与交付验收计划
 
-本计划替代 [旧计划](PLAN-1.0-2026-09-20.md)，依据 [全面审查](REVIEW-2026-10-02.zh-CN.md)。1.0 定位为桌面、CLI、Android 共用引擎的可靠性收口版本。先完成开发验收，再执行发布验收；版本号与正式 tag 在发布条件满足后更新。
+更新：2026-12-20。当前范围是唯一 GPUI 桌面端、独立原生打包与既有 core/CLI/Android 的兼容维护。
+详细自动测试计数与实测记录统一维护在 [TESTING.md](TESTING.md)，性能基准与实测对比统一维护在 [BENCHMARK.md](BENCHMARK.md)，避免多文档重复记账造成漂移。
 
-## 范围与原则
+## 1. 当前范围与非目标
 
-- 修复 R01–R15：文件所有权与原子替换、取消提交边界、搜索缓存、桌面任务生命周期、持久化字段校验、Android SAF/密码/取消/顺序队列、原生构建与发布校验和。
-- 维持现有 CLI、IPC、预设与配置迁移兼容；不新增编解码器或替换框架。
-- 不将取消 ACK 当作任务结束，不将单流/轮末缓存限额当作进程峰值保证。
-- 自动测试完成与实机/发布验收分别记录，未完成项不得标绿。
+- 唯一桌面实现是 `crates/pdf-compressor-gui`；旧 Vue/Tauri 产品、浏览器预览、`spike.rs` 原型及无消费者的 `pdf-core/specta` 特性均已移除。
+- 使用官方 GPUI 0.3.0 与 kit/component/base 1.0.0 同一类型体系；四个 workspace 成员各自声明 MSRV（`pdf-core` 1.88、`xtask` 1.88、`pdf-core-ffi` 1.93、`pdf-compressor-gui` 1.100），开发与 CI 主腿使用 Rust 1.100.1。
+- 保留原 CLI 子命令/参数/退出码/流纪律、core 预设事实源、preset/quick 配置及迁移链；GUI 直接复用 core。
+- 原生队列使用自己的 `gui-state.json`；**不自动迁移旧 WebView 队列**。密码不持久化；`gui-state.json`、`preset-user-config.json`、`quick-profile.json` 损坏或加载失败均受写保护，禁止普通保存静默覆盖。
+- 原图与现有 native visual 证据保留；真实 GPU/font smoke 与 306 张 Capture PNG/JSON 已验证，完整跨平台视觉等价与实机交互仍须独立验收。
+- 不新增编解码器、硬进程内存预算或立即取消承诺；不触碰真实用户配置、不下载/执行更新、不自动修改远程 tag/release。
 
-## 实施批次
+## 2. 工程与交付约定
 
-| 批次 | 范围 | 验收 | 状态 |
-| --- | --- | --- | --- |
-| 1 文件安全 | R01/R13/R14，共用临时文件所有权和替换实现 | 同前缀文件保留、失败不丢旧值、提交前取消 | 开发验收通过 |
-| 2 内存与调度 | R07，有界在途结果与逐项缓存控制 | 多图片缓存测试、取消/错误无死锁、保真回归 | 开发验收通过 |
-| 3 桌面队列 | R11/R12/R15 | cancel ACK 先返回、大小写路径、坏配置恢复 | 开发验收通过 |
-| 4 Android | R02/R03/R04/R05/R06/R10 | Kotlin 测试、APK 构建/lint、权限/读入限量/密码/取消/顺序链 | 开发验收通过 |
-| 5 交付 | R08/R09、版本及 ABI 检查 | 原生库缺失失败、variant 分离、GH_REPO 明确 | 开发验收通过 |
-| 6 集成验收 | 全量质量门、文档与变更记录 | 默认及可选 feature、前端构建、Android 检查 | 开发验收通过 |
+版本唯一人工源是根 `package.json.version = 1.0.0`；Node 仅运行 `scripts/sync-version.mjs` 的同步与只读检查（`--tag` 必须为 `vVERSION`），没有 npm 依赖或前端构建。
+同步覆盖七个目标：GUI/core/FFI/xtask 四个 Cargo manifest、根 `Cargo.lock`、独立 `crates/pdf-core/fuzz/Cargo.lock` 中的本地 core 版本，以及 Android `versionName`。
 
-## 发布门槛
+`xtask` 提供 `build/stage/bundle/package/verify/finalize/paths`（`--target TRIPLE --format all|deb|appimage|nsis|dmg|app-tar`）。CI 显式设置 `CARGO_TARGET_DIR`，本地解析 Cargo metadata，产物输出至 `<target_directory>/xtask/{stage,dist}`。
 
-- [x] 上述开发批次全部通过，测试结果与限制记录入本文件。
-- [ ] Windows/macOS/Linux 最终安装包各完成选档、压缩、打开、CLI/右键入口烟测。
-- [ ] Android API 34+ 队列前台服务、密码、取消、SAF 失败/权限撤销；arm64 真机低内存与后台恢复。
-- [x] 固定真实扫描件记录 RSS、耗时、取消时延；确认缓存机制不会随页数无限增长。整体解析/单图峰值仍须实测。（2026-10-18：`scripts/bench.sh` + `docs/BENCHMARK.md`——1–80 页唯一页缩放，扣 I/O 后驻留稳定约 400 MiB；取消时延 53–80 ms；目标搜索峰值 1554 MiB 如实记录）
-- [ ] 草稿 Release 校验和完整，旧版本升级验签通过。
-- [ ] 观察期从包含本批修复的候选版本开始重新计时，至少两周无阻塞回归。
-- [x] 更新单源版本到 1.0.0、Android versionCode 递增，生成变更说明并发布。（2026-11-16 发布提交；草稿 Release 发布与 AUR 跟随在流水线完成后）
+| 产物 | 固定 1.0 资产名与布局 |
+| --- | --- |
+| Deb / AppImage | `PDF.Compressor_1.0.0_amd64.deb` / `PDF.Compressor_1.0.0_amd64.AppImage`，GUI/CLI 在 `/usr/bin`；AppImage 仅带用户态依赖（不打入宿主 EGL/Vulkan/Wayland client） |
+| Windows | `PDF.Compressor_1.0.0_x64-setup.exe`；GPUI 仍装 `app.exe`，CLI 装 `binaries\pdf-compressor-cli.exe` |
+| macOS | `PDF.Compressor_1.0.0_universal.dmg`；另有内部单一 `PDF Compressor.app/` 根的 `PDF.Compressor.app.tar.gz` |
+| Arch | `pdf-compressor_1.0.0_amd64.pkg.tar.zst`；含 `provides`/`conflicts`、32/128/256 图标、完整法律文本与 Nautilus 安装器 |
 
-## 后续优化（不作为本轮开发完成条件）
+Windows 使用自有 `installer.nsi`、右键宏与 PowerShell 5.1 安全 helper（`VERSION`/`PAYLOAD_DIR`/`OUTPUT_FILE`/`ICON_FILE` 四 define）；兼容 `/P`（passive）、`/S`、`/UPDATE`、`/R`、`/ARGS` 及可选 `/PID=<decimal>`（同一句柄核对真实安装路径，禁止镜像名扫杀），安装前有界等待旧进程释放文件锁，卸载先删载荷再清注册表/快捷方式，不删除用户配置或输出。
 
-以真实基准驱动独立进程隔离、路径/流 FFI、设备动态总内存预算、签名 PDF 行为提示、进一步模块拆分。Gradle 依赖校验与供应链长跑单独跟踪。任何相关能力未经测量，不宣称已有硬进程内存上限或立即取消保证。
+## 3. 发布门槛
 
-## 实施记录
+> 自动回归计数、MSRV 实测、SDK 签名/归档校验与本机包产物状态以 [TESTING.md](TESTING.md) 为准；性能对比以 [BENCHMARK.md](BENCHMARK.md) 为准。
 
-2026-10-02：六批开发实现完成，R01–R15 对应修改与本地回归已落地。旧审查报告保持原始证据，不改写为修复后的状态。
+- [x] 官方 GPUI 0.3.0 / kit 1.0.0 与 Rust 1.100.1 下默认及 `jpx,cmyk-cms` 双配置 workspace 回归、严格 clippy、格式、版本与工作流 YAML 校验全部通过。
+- [x] 四个 workspace 成员 MSRV 分别验证（`pdf-core` 1.88、`xtask` 1.88、`pdf-core-ffi` 1.93、`pdf-compressor-gui` 1.100）。
+- [x] 真实 GPU/font smoke 与 306 张生产 Capture PNG/JSON（含两页 sRGB 对照）验证通过。
+- [x] 核心引擎与 GPUI 性能优化落地并通过同机同语料 `scripts/bench/run.py --check`（零回归项；`target-size 2MB` 耗时 -41.8%、峰值 RSS -34.8%）。
+- [x] 本机 release GUI/CLI 构建、真实进程 `--version`/`--help` 与 5 类 IPC 烟测、AppImage（7-Zip/ELF/AppRun/`--cli --help`）与 Arch（19 路径/`provides`/`conflicts`）验证通过（产物为 unsigned）。
+- [x] 官方 `minisign 0.12` 与 `7-Zip` 真实 SDK 测试通过（临时测试密钥，未读取生产私钥）。
+- [ ] 官方旧 Linux baseline（Ubuntu 22.04）重建/运行、`.deb` 载荷、选档/压缩/打开/右键及原位升级烟测完成（本机 ELF GLIBC floor 2.44 不代表 Ubuntu 22.04 通用兼容）。
+- [ ] Windows 真实 `makensis`/PowerShell 5.1 实机验收：编译、新装、非 ASCII 用户名路径升级、`/P /S /UPDATE /R /ARGS /PID=`、卸载保留配置与输出。
+- [ ] macOS universal 双架构、`.dmg` 与 `PDF.Compressor.app.tar.gz`、真实 `plutil`/Finder Quick Action 及启动/文件关联/取消实机验收。
+- [ ] 旧版本客户端使用既有公钥对 1.0 新产物真实验签与原位升级验证。
+- [ ] Android 本候选 APK 签名、双 ABI、API 34+ 前台服务、arm64 真机低内存与 Doze 后台恢复实机验收。
+- [ ] OS 签名/公证状态与 SmartScreen/Gatekeeper 流程核实；当前无 Authenticode / Developer ID / 公证。
+- [ ] 候选版本观察期从实际发布候选源码重新计时，至少两周无阻塞回归。
 
-| 审查项 | 实施结果 | 验证证据 |
-| --- | --- | --- |
-| R01/R14 | `pdf-core::atomic_file` 统一 PDF/配置写入；临时文件对象仅清理自己；失败保留旧目标；预设读改写串行 | 原子替换/取消/同前缀文件、并发预设保存回归 |
-| R13 | 序列化后、最终提交前检查取消；目标搜索候选只在内存验证，最终结果才写入 | 提交前取消、全部目标搜索和 CLI e2e 回归 |
-| R07 | workers 拉取任务、主线程并行消费有界结果；每图缓存配额在返回前裁剪；Android 单图片 worker、64 MiB 保留缓存 | 背压/取消/失败回归、强制缓存逐出及重编码一致、既有多图 RSS 测试 |
-| R11/R12/R15 | 等待原始 native Promise、冻结取消队列；保留路径大小写；版本化队列读取兼容旧数组、字段规范化 | cancel ACK 先返回、后续分析不启动、路径/存储测试 |
-| R02/R03 | dataSync 专用权限；SAF IO dispatcher、已知大小检查与未知长度限量读取 | 最终 APK `aapt dump permissions`；限额与取消读入测试 |
-| R04/R05 | 分析阶段密码重试；Kotlin CancellationException 恢复状态；generation 隔离旧任务 | ViewModel 密码、协程取消、旧任务覆盖测试 |
-| R06/R10 | WorkManager 逐项 then；SAF 写入失败/空流删除本次 URI | 工作链依赖及失败写入测试 |
-| R08/R09 | 校验和 job 设置 GH_REPO；AGP 按 variant 生成 JNI 库、验证 ABI，脚本使用 --locked | 双 ABI APK 校验；缺 NDK 预检退出 1；assemble dry-run 包含 buildRustDebug/buildRustRelease |
+## 4. 发布与更新边界
 
-### 最终本地检查
+- `release.yml` 的 `workflow_dispatch` 默认仅产出 workflow artifacts；仅显式 `upload_to_draft=true`（或 tag push）进入签名/草稿分支，且强制验证远端 tag commit 等于构建源码、并发按 tag 串行化、拒绝覆盖 public release。
+- `xtask finalize` 在六类桌面资产齐全后用固定 SHA 的 `minisign 0.12` 签名并独立验签，生成 `latest.json`、四类 updater `.sig`（outer-base64）与签名 `SHA256SUMS`。保留既有公钥及历史 secret 名称 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 仅用于维护既有信任链。
+- Arch 不生成 `.pkg.tar.zst.sig`（避免 pacman 误认 OpenPGP）；Android APK 签名与校验和独立于桌面 `SHA256SUMS`。
+- GPUI 应用内更新仅手动检查和打开固定 Releases 页，不下载、验签、安装或重启。
 
-- `bash scripts/quality-gate.sh` 全部通过：workspace 260 项通过、1 项忽略；核心默认库 191 项，可选 `jpx,cmyk-cms` 核心库 218 项；桌面壳两种 feature 组合各 18 项；前端 10 个文件、81 项通过，类型检查/构建通过。各 feature 轮次有重复测试，不能相加作为独立总数。
-- `./gradlew testDebugUnitTest assembleDebug lintDebug --no-daemon` 通过：Kotlin 11 项（ViewModel 3、限量读取/输出 6、工作链 2），无失败/忽略。
-- Android lint 0 error、23 warning：依赖版本、图标、未使用资源、复数文案与已有 API 常量提示；本轮未宣称 warning 清零。
-- `python3 scripts/check-android-apk.py .../app-debug.apk` 通过，两个 ABI 均有非空 ELF 引擎；最终 APK 包含 `FOREGROUND_SERVICE_DATA_SYNC`。
-- `./gradlew assemble --dry-run --no-daemon` 通过，同时包含 Debug/Release 原生任务；未执行 release APK 构建。
-- `cargo fmt --all -- --check`、`git diff --check` 通过；Rust/TypeScript/Kotlin 公共生成绑定未变。
-- 生成的可安装开发包：`android/app/build/outputs/apk/debug/app-debug.apk`。
+## 5. 历史记录摘要（R01–R15 与 Android 起步，2026-10 至 2026-11）
 
-### 验收边界与遗留
-
-1. 本次为代码和本地开发验收。尚未运行新的 API 34+ 模拟器/arm64 真机、Windows/macOS 安装包、远程草稿 Release 或更新验签；上方发布门槛保留未勾选。
-2. 缓存限额保证保留解码缓存不会随图片总数无限累计；输入对象图、序列化和单图瞬时分配不属于这一限额。独立进程隔离、设备总 RSS 硬预算仍属后续优化。
-3. SAF 写入异常会尽力清理本次 URI，但 provider 不保证原子提交；系统硬杀进程后的恢复/去重仍需真机验证，不能承诺跨 provider 的 exactly-once 输出。
-4. 原子写入失败保留旧目标；硬杀进程可能留下专属随机临时文件，不再扫描用户目录删除疑似残留。启动时清理机制需另行设计所有权协议。
-5. 2026-11-16：按维护者决定在实机烟测与两周观察期完成前进入 1.0.0 发布（上述未勾选门槛保留，作为遗留风险记录）；版本单源提升至 1.0.0，Android versionCode 1→2。v0.11.0 tag 因 tauri `--locked` 流水线缺陷未产出 Release，其变更随 1.0.0 交付，tag 保留为历史标记。
+早期可靠性收口（R01–R15）与 Android P0–P6 落地成果保留于共享 `pdf-core` / `pdf-core-ffi` / `android/`：
+- **文件安全（R01/R13/R14）**：`pdf-core::atomic_file` 独占临时文件与原子替换（现含流式 `write_stream_checked`），提交前复查取消，失败保留旧目标，预设写串行化。
+- **内存与并发（R07）**：有界工作线程池、逐图缓存裁剪与全局预算联动、Android 串行图片处理与受控缓存预算。
+- **Android（R02–R06/R08–R10）**：`dataSync` 前台服务权限、SAF IO 线程限量读取与失败清理、分析密码重试与 generation 隔离、WorkManager 顺序链、分 variant 双 ABI 构建校验。
+- 2026-11-16 历史提交曾将版本单源升至 1.0.0（Android `versionCode` 1→2）并产出旧 Tauri 草稿；该草稿与本分支 GPUI 源码不对应，正式切换须在完成上方未勾选门槛后经人工显式确认执行。

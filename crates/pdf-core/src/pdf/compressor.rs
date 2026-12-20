@@ -25,7 +25,10 @@ use super::ensure_not_cancelled;
 use super::optional_integer;
 use super::settings::CompressionSettings;
 use super::validate_input_path;
-use super::workers::{run_worker_pool, CHANNEL_BUFFER_MULTIPLIER};
+use super::workers::{
+    run_worker_pool, run_worker_pool_with_state, PoolConfig, CHANNEL_BUFFER_MULTIPLIER,
+};
+use super::CountingWriter;
 use crate::{
     error::AppError,
     models::{BackendNotice, CompressionResponse, ProgressUpdate},
@@ -486,26 +489,44 @@ pub(crate) fn save_and_build_response_with_renumber(
 ) -> Result<CompressionResponse, AppError> {
     // Serialization can take a while on large documents — a cancellation
     // that lands during it must not still write the output and report
-    // success. This is the last checkpoint before the atomic rename.
+    // success. Streaming directly into a same-directory temp file avoids
+    // holding a full serialized `Vec<u8>` copy in memory alongside the
+    // document; non-improving or cancelled runs drop the temp without
+    // committing.
     ensure_not_cancelled(cancel_flag, task_id)?;
-    let (serialized, counters) = serialize_and_count(
-        document,
+    document.prune_objects();
+    if renumber_objects {
+        document.renumber_objects();
+    }
+
+    let (compressed_size_bytes, committed) = crate::atomic_file::write_stream_checked(
+        output_path,
+        |writer| {
+            let mut counter = CountingWriter::new(writer);
+            document
+                .save_modern(&mut counter)
+                .map_err(|e| AppError::PdfBuild(format!("Failed to save optimized PDF: {e}")))?;
+            Ok(counter.bytes_written())
+        },
+        |&compressed_size_bytes| {
+            ensure_not_cancelled(cancel_flag, task_id)?;
+            Ok(original_size_bytes == 0 || compressed_size_bytes < original_size_bytes)
+        },
+    )?;
+
+    let mut counters = build_compression_response(
         original_size_bytes,
+        compressed_size_bytes,
         started_at,
         settings,
         stats,
-        renumber_objects,
-    )?;
-    let compressed_size_bytes = serialized.len() as u64;
+    );
 
-    // --- Never leave an output that did not improve on the original ---
-    // Serialize-then-compare (instead of write-then-stat) so a non-improving
-    // result never touches the disk; a file left behind by an earlier
-    // optimistic round of the target-size search is removed.
-    if original_size_bytes > 0 && compressed_size_bytes >= original_size_bytes {
+    if !committed {
+        // Remove the 0-byte claim placeholder (or any earlier output) so a
+        // non-improving run leaves nothing behind.
         let _ = fs::remove_file(output_path);
-        let mut response = counters;
-        response.notices.insert(
+        counters.notices.insert(
             0,
             BackendNotice::new(
                 "compress.warning.outputNotSmaller",
@@ -518,13 +539,8 @@ pub(crate) fn save_and_build_response_with_renumber(
             .with_value("originalBytes", original_size_bytes.to_string())
             .with_value("bestBytes", compressed_size_bytes.to_string()),
         );
-        return Ok(response);
+        return Ok(counters);
     }
-
-    ensure_not_cancelled(cancel_flag, task_id)?;
-    crate::atomic_file::write_checked(output_path, &serialized, || {
-        ensure_not_cancelled(cancel_flag, task_id)
-    })?;
 
     let saved_bytes = original_size_bytes.saturating_sub(compressed_size_bytes);
     let savings_percent = if original_size_bytes == 0 {
@@ -552,6 +568,26 @@ fn write_output_atomically(output_path: &Path, bytes: &[u8]) -> Result<(), AppEr
     crate::atomic_file::write(output_path, bytes)
 }
 
+/// Estimate the serialized PDF byte length from the sum of all stream payloads
+/// plus a modest per-object dictionary/xref framing allowance, avoiding repeated
+/// `Vec` doublings in pipe mode.
+fn estimate_serialized_capacity(document: &Document) -> usize {
+    let stream_bytes: usize = document
+        .objects
+        .values()
+        .filter_map(|object| match object {
+            Object::Stream(stream) => Some(stream.content.len()),
+            _ => None,
+        })
+        .fold(0usize, usize::saturating_add);
+    let framing = document
+        .objects
+        .len()
+        .saturating_mul(128)
+        .saturating_add(4096);
+    stream_bytes.saturating_add(framing)
+}
+
 /// Serialize the optimized document and assemble the notice stack and
 /// counter skeleton shared by both write paths (file output and the bytes
 /// pipeline), so their reports stay identical.
@@ -571,12 +607,61 @@ pub(crate) fn serialize_and_count(
         document.renumber_objects();
     }
 
-    let mut serialized = Vec::new();
+    let mut serialized = Vec::with_capacity(estimate_serialized_capacity(document));
     document
         .save_modern(&mut serialized)
         .map_err(|e| AppError::PdfBuild(format!("Failed to save optimized PDF: {e}")))?;
     let compressed_size_bytes = serialized.len() as u64;
+    let counters = build_compression_response(
+        original_size_bytes,
+        compressed_size_bytes,
+        started_at,
+        settings,
+        stats,
+    );
 
+    Ok((serialized, counters))
+}
+
+/// Measure the exact serialized byte size of `document` without allocating a
+/// backing `Vec<u8>` (used by intermediate target-size verification rounds in
+/// file mode).
+pub(crate) fn count_serialized_and_build_response(
+    document: &mut Document,
+    original_size_bytes: u64,
+    started_at: Instant,
+    settings: &CompressionSettings,
+    stats: &mut CompressionStats,
+    renumber_objects: bool,
+) -> Result<CompressionResponse, AppError> {
+    document.prune_objects();
+    if renumber_objects {
+        document.renumber_objects();
+    }
+
+    let mut counter = CountingWriter::sink();
+    document
+        .save_modern(&mut counter)
+        .map_err(|e| AppError::PdfBuild(format!("Failed to save optimized PDF: {e}")))?;
+    let compressed_size_bytes = counter.bytes_written();
+
+    Ok(build_compression_response(
+        original_size_bytes,
+        compressed_size_bytes,
+        started_at,
+        settings,
+        stats,
+    ))
+}
+
+/// Assemble the standard notice stack and counter skeleton from `stats`.
+fn build_compression_response(
+    original_size_bytes: u64,
+    compressed_size_bytes: u64,
+    started_at: Instant,
+    settings: &CompressionSettings,
+    stats: &mut CompressionStats,
+) -> CompressionResponse {
     // --- Build result notices ---
     stats.notices.insert(
         0,
@@ -701,7 +786,7 @@ pub(crate) fn serialize_and_count(
     }
 
     let elapsed_ms = started_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
-    let counters = CompressionResponse {
+    CompressionResponse {
         output_path: String::new(),
         original_size_bytes: original_size_bytes as f64,
         compressed_size_bytes: compressed_size_bytes as f64,
@@ -715,9 +800,7 @@ pub(crate) fn serialize_and_count(
         metadata_removed: stats.metadata_removed,
         output_was_smaller: false,
         notices: std::mem::take(&mut stats.notices),
-    };
-
-    Ok((serialized, counters))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -809,21 +892,42 @@ where
     stats.streams_deduplicated = streams_merged as usize;
 
     // --- Lossless pass: drop /Font and /XObject resource entries no content
-    // stream references (conservative — unsafe-looking pages keep everything) ---
-    stats.resources_removed = super::resources::remove_unused_resources(document);
+    // stream references (conservative — unsafe-looking pages keep everything).
+    // When font subsetting is enabled and the document has at least one Type0
+    // candidate, retain the decoded page content trees so the subsetter reuses
+    // them immediately without decompressing/parsing every page a second time.
+    #[cfg(feature = "subset-fonts")]
+    let capture_page_contents =
+        settings.subset_fonts && super::fonts::has_subsettable_candidates(document);
+    #[cfg(not(feature = "subset-fonts"))]
+    let capture_page_contents = false;
 
-    // --- Optional pass: shrink embedded CID TrueType fonts to used glyphs ---
+    let (resources_removed, cached_page_contents) =
+        super::resources::remove_unused_resources_with_content_cache(
+            document,
+            capture_page_contents,
+        );
+    stats.resources_removed = resources_removed;
+
+    // --- Optional pass: shrink embedded CID TrueType/CFF fonts to used glyphs ---
     if settings.subset_fonts {
         #[cfg(feature = "subset-fonts")]
         {
-            let outcome = super::fonts::subset_embedded_fonts(document, cancel_flag, task_id)?;
+            let outcome = super::fonts::subset_embedded_fonts(
+                document,
+                cached_page_contents,
+                cancel_flag,
+                task_id,
+            )?;
             stats.fonts_subsetted += outcome.fonts_subsetted;
             stats.font_bytes_saved += outcome.bytes_saved;
         }
         // Without the `subset-fonts` feature the flag is accepted but inert;
         // the build simply does not contain the subsetting engine.
         #[cfg(not(feature = "subset-fonts"))]
-        let _ = (cancel_flag, task_id);
+        let _ = (cached_page_contents, cancel_flag, task_id);
+    } else {
+        drop(cached_page_contents);
     }
 
     // Soft-mask streams carry Subtype /Image too — collect the ids referenced
@@ -921,65 +1025,71 @@ where
         stats.metadata_removed = remove_metadata(document);
     }
 
-    // --- Color-space context: needs the intact document (ICC streams,
-    // indexed lookup tables, resource-dictionary name aliases) ---
-    let aliases = super::colorspace::collect_color_space_aliases(document);
+    // --- Color-space & JBIG2 globals context (only needed when images exist) ---
     let mut color_space_by_image = HashMap::new();
-    for &image_id in &image_object_ids {
-        let Some(Object::Stream(stream)) = document.objects.get(&image_id) else {
-            continue;
-        };
-        if let Some(info) = super::colorspace::resolve_image_color_space(document, stream, &aliases)
-        {
-            color_space_by_image.insert(image_id, info);
-        }
-    }
-
-    // --- JBIG2 globals: shared symbol-dictionary segments referenced via
-    // `/JBIG2Globals` — decoded once per document while it is intact (the
-    // same pre-resolution pattern as the color spaces above). The standard
-    // location is `/DecodeParms << /JBIG2Globals N 0 R >>` (spec: filter
-    // parameters); the stream-dictionary top level is kept as a fallback
-    // for nonstandard producers. Multiple images typically share one
-    // globals object, so the bytes decompress once per object. ---
     let mut jbig2_globals_by_image: HashMap<ObjectId, Arc<Vec<u8>>> = HashMap::new();
-    let mut globals_bytes_by_object: HashMap<ObjectId, Arc<Vec<u8>>> = HashMap::new();
-    for &image_id in &image_object_ids {
-        let Some(Object::Stream(stream)) = document.objects.get(&image_id) else {
-            continue;
-        };
-        let globals_id = match stream.dict.get(b"DecodeParms") {
-            Ok(Object::Dictionary(parms)) => match parms.get(b"JBIG2Globals") {
-                Ok(Object::Reference(globals_id)) => Some(*globals_id),
-                _ => None,
-            },
-            _ => match stream.dict.get(b"JBIG2Globals") {
-                Ok(Object::Reference(globals_id)) => Some(*globals_id),
-                _ => None,
-            },
-        };
-        let Some(globals_id) = globals_id else {
-            continue;
-        };
-        let bytes = match globals_bytes_by_object.get(&globals_id) {
-            Some(cached) => cached.clone(),
-            None => {
-                let Some(Object::Stream(globals)) = document.objects.get(&globals_id) else {
-                    continue;
-                };
-                match globals.get_plain_content_with_limit(super::MAX_JBIG2_GLOBALS_BYTES) {
-                    Ok(bytes) => {
-                        let bytes = Arc::new(bytes);
-                        globals_bytes_by_object.insert(globals_id, bytes.clone());
-                        bytes
-                    }
-                    Err(_) => continue,
-                }
+    if !image_object_ids.is_empty() {
+        let aliases = super::colorspace::collect_color_space_aliases(document);
+        let mut color_space_cache = super::colorspace::ColorSpaceResolveCache::default();
+        for &image_id in &image_object_ids {
+            let Some(Object::Stream(stream)) = document.objects.get(&image_id) else {
+                continue;
+            };
+            if let Some(info) = super::colorspace::resolve_image_color_space(
+                document,
+                stream,
+                &aliases,
+                &mut color_space_cache,
+            ) {
+                color_space_by_image.insert(image_id, info);
             }
-        };
-        // Arc, not a byte copy: one shared globals object fans out to every
-        // referencing image without duplicating its bytes per image.
-        jbig2_globals_by_image.insert(image_id, bytes);
+        }
+
+        // --- JBIG2 globals: shared symbol-dictionary segments referenced via
+        // `/JBIG2Globals` — decoded once per document while it is intact (the
+        // same pre-resolution pattern as the color spaces above). The standard
+        // location is `/DecodeParms << /JBIG2Globals N 0 R >>` (spec: filter
+        // parameters); the stream-dictionary top level is kept as a fallback
+        // for nonstandard producers. Multiple images typically share one
+        // globals object, so the bytes decompress once per object. ---
+        let mut globals_bytes_by_object: HashMap<ObjectId, Arc<Vec<u8>>> = HashMap::new();
+        for &image_id in &image_object_ids {
+            let Some(Object::Stream(stream)) = document.objects.get(&image_id) else {
+                continue;
+            };
+            let globals_id = match stream.dict.get(b"DecodeParms") {
+                Ok(Object::Dictionary(parms)) => match parms.get(b"JBIG2Globals") {
+                    Ok(Object::Reference(globals_id)) => Some(*globals_id),
+                    _ => None,
+                },
+                _ => match stream.dict.get(b"JBIG2Globals") {
+                    Ok(Object::Reference(globals_id)) => Some(*globals_id),
+                    _ => None,
+                },
+            };
+            let Some(globals_id) = globals_id else {
+                continue;
+            };
+            let bytes = match globals_bytes_by_object.get(&globals_id) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let Some(Object::Stream(globals)) = document.objects.get(&globals_id) else {
+                        continue;
+                    };
+                    match globals.get_plain_content_with_limit(super::MAX_JBIG2_GLOBALS_BYTES) {
+                        Ok(bytes) => {
+                            let bytes = Arc::new(bytes);
+                            globals_bytes_by_object.insert(globals_id, bytes.clone());
+                            bytes
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            };
+            // Arc, not a byte copy: one shared globals object fans out to every
+            // referencing image without duplicating its bytes per image.
+            jbig2_globals_by_image.insert(image_id, bytes);
+        }
     }
 
     Ok(DocumentPreparation {
@@ -1149,36 +1259,45 @@ fn dedupe_apply_replacements(document: &mut Document, replacements: &HashMap<Obj
 /// incoming reference. Fully lossless: dictionaries must match key-for-key
 /// (references only merge when they already point at the same object) and the
 /// content bytes must be identical. Returns `(images_merged, other_merged)`.
+///
+/// Streams are pre-bucketed by `(content.len(), dict.len())` so unique
+/// streams (the common case for distinct JPEG pages) skip hashing their
+/// payload bytes completely.
 fn dedupe_identical_streams(document: &mut Document) -> (u32, u32) {
-    let stream_ids: Vec<ObjectId> = document
-        .objects
-        .iter()
-        .filter_map(|(&id, object)| matches!(object, Object::Stream(_)).then_some(id))
-        .collect();
+    let mut buckets: HashMap<(usize, usize), Vec<ObjectId>> = HashMap::new();
+    for (&id, object) in &document.objects {
+        if let Object::Stream(stream) = object {
+            buckets
+                .entry((stream.content.len(), stream.dict.len()))
+                .or_default()
+                .push(id);
+        }
+    }
 
-    let mut first_by_hash: HashMap<u64, ObjectId> = HashMap::new();
     let mut replacements: HashMap<ObjectId, ObjectId> = HashMap::new();
     let mut images_merged = 0u32;
     let mut other_merged = 0u32;
 
-    for id in stream_ids {
-        // Already rewritten away as a duplicate of an earlier object.
-        if replacements.contains_key(&id) {
+    for ids in buckets.into_values() {
+        if ids.len() < 2 {
             continue;
         }
-        let Some(Object::Stream(stream)) = document.objects.get(&id) else {
-            continue;
-        };
-
-        let hash = stream_fingerprint(stream);
-        match first_by_hash.get(&hash) {
-            Some(&first_id) => {
-                // Verify exact equality — a hash alone must never merge streams.
-                let identical = matches!(
+        let mut by_hash: HashMap<u64, Vec<ObjectId>> = HashMap::with_capacity(ids.len());
+        for id in ids {
+            let Some(Object::Stream(stream)) = document.objects.get(&id) else {
+                continue;
+            };
+            let hash = stream_fingerprint(stream);
+            let candidates = by_hash.entry(hash).or_default();
+            // Verify exact equality — a hash alone must never merge streams.
+            let matched = candidates.iter().copied().find(|&first_id| {
+                matches!(
                     (document.objects.get(&first_id), document.objects.get(&id)),
                     (Some(first), Some(dup)) if objects_equivalent(first, dup)
-                );
-                if identical {
+                )
+            });
+            match matched {
+                Some(first_id) => {
                     replacements.insert(id, first_id);
                     if is_image_stream(stream) {
                         images_merged += 1;
@@ -1186,9 +1305,9 @@ fn dedupe_identical_streams(document: &mut Document) -> (u32, u32) {
                         other_merged += 1;
                     }
                 }
-            }
-            None => {
-                first_by_hash.insert(hash, id);
+                None => {
+                    candidates.push(id);
+                }
             }
         }
     }
@@ -1268,6 +1387,7 @@ where
 
     // --- Serial path (1 worker) ---
     if worker_count <= 1 {
+        let mut resizer = fast_image_resize::Resizer::new();
         for (index, task) in image_tasks.into_iter().enumerate() {
             ensure_not_cancelled(runtime.cancel_flag, runtime.task_id)?;
             let ImageTask {
@@ -1289,6 +1409,7 @@ where
                     None,
                     color_space.as_ref(),
                     jbig2_globals.as_deref().map(Vec::as_slice),
+                    &mut resizer,
                 )
             })?;
             apply_image_optimization(document, object_id, stream, smask, optimization, stats);
@@ -1306,13 +1427,16 @@ where
 
     // --- Parallel path: the shared scoped pool (see workers.rs) ---
     let mut completed = 0usize;
-    run_worker_pool(
+    run_worker_pool_with_state(
         image_tasks,
-        worker_count,
-        worker_count * CHANNEL_BUFFER_MULTIPLIER,
-        runtime.cancel_flag,
-        runtime.task_id,
-        |task: ImageTask| {
+        PoolConfig {
+            worker_count,
+            buffer: worker_count * CHANNEL_BUFFER_MULTIPLIER,
+            cancel_flag: runtime.cancel_flag,
+            task_id: runtime.task_id,
+        },
+        fast_image_resize::Resizer::new,
+        |resizer, task: ImageTask| {
             let ImageTask {
                 object_id,
                 stream,
@@ -1332,6 +1456,7 @@ where
                     None,
                     color_space.as_ref(),
                     jbig2_globals.as_deref().map(Vec::as_slice),
+                    resizer,
                 )
             });
             // The borrowed originals travel back with the outcome so
@@ -1448,7 +1573,7 @@ pub(super) fn take_image_tasks(
 /// Write an optimization result back into the document. `stream`/`smask` are
 /// the moved-out originals: restored verbatim on skip, consumed (dropped) on
 /// recompression.
-fn apply_image_optimization(
+pub(super) fn apply_image_optimization(
     document: &mut Document,
     object_id: ObjectId,
     stream: Stream,
@@ -1526,15 +1651,15 @@ fn stream_is_compressible(stream: &Stream) -> bool {
 }
 
 /// Deflate-compress a batch of eligible non-image streams in parallel.
-/// Streams are moved out, compressed in per-thread chunks (no locking), and
-/// moved back — failures leave a stream untouched, exactly as before.
+/// Streams are sorted largest-first and pulled dynamically through
+/// `run_worker_pool` so one oversized stream cannot stall a fixed chunk.
 fn compress_non_image_streams(
     document: &mut Document,
     candidate_ids: &[ObjectId],
     cancel_flag: &Arc<AtomicBool>,
     task_id: &str,
 ) -> Result<usize, AppError> {
-    // Move the candidates out so worker chunks can own their slice.
+    // Move the candidates out so workers own each stream exclusively.
     let mut taken: Vec<(ObjectId, Stream)> = candidate_ids
         .iter()
         .filter_map(|&object_id| match document.objects.remove(&object_id) {
@@ -1547,59 +1672,45 @@ fn compress_non_image_streams(
         })
         .collect();
 
+    // Largest first → heavy streams start immediately, eliminating straggler tails.
+    taken.sort_unstable_by_key(|(_, stream)| std::cmp::Reverse(stream.content.len()));
+
     let worker_count = stream_worker_count(taken.len());
-    let compressed = if worker_count <= 1 {
+    if worker_count <= 1 {
         let mut compressed = 0;
-        for (_, stream) in taken.iter_mut() {
+        for (object_id, mut stream) in taken {
             if cancel_flag.load(Ordering::Relaxed) {
-                break;
+                document.objects.insert(object_id, Object::Stream(stream));
+                continue;
             }
             if stream.compress().is_ok() {
                 compressed += 1;
             }
+            document.objects.insert(object_id, Object::Stream(stream));
         }
-        compressed
-    } else {
-        let chunk_size = taken.len().div_ceil(worker_count);
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for chunk in taken.chunks_mut(chunk_size) {
-                let cancel_flag = &*cancel_flag;
-                handles.push(scope.spawn(move || {
-                    let mut compressed = 0;
-                    for (_, stream) in chunk.iter_mut() {
-                        if cancel_flag.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if stream.compress().is_ok() {
-                            compressed += 1;
-                        }
-                    }
-                    compressed
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|handle| match handle.join() {
-                    Ok(compressed) => compressed,
-                    Err(_) => {
-                        // The chunk's streams stay uncompressed (restored
-                        // below) — but the panic must not be silent.
-                        eprintln!(
-                            "pdf-core: a stream-compression worker panicked; \
-                             its streams stay as-is"
-                        );
-                        0
-                    }
-                })
-                .sum()
-        })
-    };
-
-    // Restore every stream, compressed or not.
-    for (object_id, stream) in taken {
-        document.objects.insert(object_id, Object::Stream(stream));
+        ensure_not_cancelled(cancel_flag, task_id)?;
+        return Ok(compressed);
     }
+
+    let mut compressed = 0usize;
+    run_worker_pool(
+        taken,
+        worker_count,
+        worker_count * CHANNEL_BUFFER_MULTIPLIER,
+        cancel_flag,
+        task_id,
+        |(object_id, mut stream)| {
+            let ok = stream.compress().is_ok();
+            (object_id, stream, ok)
+        },
+        |(object_id, stream, ok)| {
+            if ok {
+                compressed += 1;
+            }
+            document.objects.insert(object_id, Object::Stream(stream));
+            Ok(())
+        },
+    )?;
 
     ensure_not_cancelled(cancel_flag, task_id)?;
     Ok(compressed)
@@ -1696,29 +1807,33 @@ fn remove_metadata(document: &mut Document) -> bool {
 /// Soft budget for concurrently-held decoded bitmaps across the image worker
 /// pool. The pool used to run a fixed 8 workers: eight concurrent decodes of
 /// large scans (an 8000×8000 RGB page decodes to ~192 MB) can transiently
-/// hold multiple GiB. Workers are now additionally bounded by this budget
-/// divided by the largest single decoded-bitmap estimate.
-const IMAGE_DECODE_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+/// hold multiple GiB. Workers are bounded by this budget divided by the
+/// largest single per-worker transient estimate.
+pub(crate) const IMAGE_DECODE_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Estimate the decoded size of a stream's bitmap, so the worker pool can
-/// bound concurrently-held planes. Pixel-count based; falls back to a ~12:1
-/// JPEG compression heuristic when the dictionary carries no usable
-/// dimensions. JPX streams decode through OpenJPEG, which buffers 4 bytes per
-/// sample per component (`opj_image_t` data) before the assembled RGB plane —
-/// 19 bytes per pixel worst case (4 components); `DeviceCMYK` raw streams
-/// transiently hold the 4-channel source next to the converted plane.
+/// Estimate the peak transient memory a worker holds while decoding, resizing,
+/// and progressive-JPEG encoding `stream`.
+///
+/// - `JPXDecode`: OpenJPEG buffers 4 bytes/sample/component (`opj_image_t`)
+///   next to the assembled RGB plane — 19 bytes/pixel worst case.
+/// - `DeviceCMYK`: 4-channel source + converted 3-channel RGB + resize/encode
+///   working buffers — ~11 bytes/pixel.
+/// - `DCTDecode` / RGB: decoded RGB plane (3 B/px) + resize destination &
+///   convolution buffer (~2-3 B/px) + progressive DCT coefficient buffers
+///   (~4-6 B/px) — ~9 bytes/pixel transient peak.
+/// - Fallback without readable dimensions: ~24× the compressed stream length.
 pub(crate) fn estimated_decoded_bitmap_bytes(stream: &Stream) -> u64 {
     let bytes_per_pixel: u64 = if filter_names_contain(stream, b"JPXDecode") {
         19
     } else if matches!(stream.dict.get(b"ColorSpace"), Ok(Object::Name(name)) if name.as_slice() == b"DeviceCMYK")
     {
-        7
+        11
     } else {
-        3
+        9
     };
     match pixel_count(stream) {
         Some(pixels) => pixels.saturating_mul(bytes_per_pixel),
-        None => (stream.content.len() as u64).saturating_mul(12),
+        None => (stream.content.len() as u64).saturating_mul(24),
     }
 }
 
@@ -1733,11 +1848,24 @@ fn filter_names_contain(stream: &Stream, name: &[u8]) -> bool {
     }
 }
 
-/// Decide how many worker threads to use for image optimization.
-/// Uses all available cores minus one (for the main thread), capped at
-/// `MAX_IMAGE_WORKERS` and by the decode memory budget. Falls back to serial
-/// for small task counts.
+/// Decide how many worker threads to use for image optimization under the
+/// default decode memory budget.
 pub(crate) fn image_worker_count(task_count: usize, max_estimated_bitmap_bytes: u64) -> usize {
+    image_worker_count_with_budget(
+        task_count,
+        max_estimated_bitmap_bytes,
+        IMAGE_DECODE_MEMORY_BUDGET_BYTES,
+    )
+}
+
+/// Decide how many worker threads to use under an explicit transient memory
+/// budget (target-size search deducts its retained bitmap cache budget before
+/// sizing the worker pool so cache + worker transient peaks never stack).
+pub(crate) fn image_worker_count_with_budget(
+    task_count: usize,
+    max_estimated_bitmap_bytes: u64,
+    memory_budget_bytes: u64,
+) -> usize {
     if task_count < MIN_PARALLEL_IMAGE_OBJECTS {
         return 1;
     }
@@ -1751,11 +1879,10 @@ pub(crate) fn image_worker_count(task_count: usize, max_estimated_bitmap_bytes: 
 
     let usable = available.saturating_sub(1).max(1);
     // A missing estimate (`checked_div` → None) or a bitmap larger than the
-    // whole budget still allows one worker — the pool never goes serial here.
-    let memory_cap = (IMAGE_DECODE_MEMORY_BUDGET_BYTES
+    // whole budget still allows one worker — the pool never goes to zero.
+    let memory_cap = memory_budget_bytes
         .checked_div(max_estimated_bitmap_bytes)
-        .unwrap_or(0)
-        .max(1)) as usize;
+        .map_or(MAX_IMAGE_WORKERS, |n| (n as usize).max(1));
     task_count
         .min(usable)
         .min(MAX_IMAGE_WORKERS)
@@ -1962,11 +2089,10 @@ mod tests {
     fn bitmap_estimates_scale_with_codec_memory() {
         use lopdf::{dictionary, Stream};
 
-        // Same 2000×1500 geometry: a plain raw/JPEG stream costs ~9 MB
-        // (3 bytes/pixel), a DeviceCMYK raw plane ~21 MB (source + converted
-        // plane), a JPX codestream ~57 MB (OpenJPEG's 4-byte samples per
-        // component plus the assembled plane). The pool must shrink as the
-        // per-image worst case grows.
+        // Same 2000×1500 geometry: a progressive JPEG/RGB worker holds ~27 MB
+        // transiently (9 B/px: decoded + resized + progressive DCT buffers),
+        // DeviceCMYK ~33 MB (11 B/px), JPX ~57 MB (19 B/px). The pool shrinks
+        // as the per-image worst case grows.
         let jpeg_stream = Stream::new(
             dictionary! { "Width" => 2000, "Height" => 1500, "Filter" => "DCTDecode" },
             vec![0u8; 1024],
@@ -1979,9 +2105,65 @@ mod tests {
             dictionary! { "Width" => 2000, "Height" => 1500, "Filter" => "JPXDecode" },
             vec![0u8; 1024],
         );
-        assert_eq!(estimated_decoded_bitmap_bytes(&jpeg_stream), 9_000_000);
-        assert_eq!(estimated_decoded_bitmap_bytes(&cmyk_stream), 21_000_000);
+        assert_eq!(estimated_decoded_bitmap_bytes(&jpeg_stream), 27_000_000);
+        assert_eq!(estimated_decoded_bitmap_bytes(&cmyk_stream), 33_000_000);
         assert_eq!(estimated_decoded_bitmap_bytes(&jpx_stream), 57_000_000);
+    }
+
+    #[test]
+    fn worker_count_respects_reduced_target_search_budget() {
+        let per_worker = 128 * 1024 * 1024;
+        let full = image_worker_count_with_budget(16, per_worker, 1024 * 1024 * 1024);
+        let constrained = image_worker_count_with_budget(16, per_worker, 256 * 1024 * 1024);
+        assert!(
+            constrained <= 2,
+            "256 MiB / 128 MiB allows at most 2 workers"
+        );
+        assert!(constrained <= full);
+    }
+
+    #[test]
+    fn bucketed_dedupe_merges_matching_streams_and_keeps_unique_ones() {
+        use lopdf::{dictionary, Stream};
+
+        let mut doc = Document::with_version("1.5");
+        let dup_a = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 10 },
+            vec![1, 2, 3, 4],
+        ));
+        let dup_b = doc.add_object(Stream::new(
+            dictionary! { "Width" => 10, "Subtype" => "Image", "Type" => "XObject" },
+            vec![1, 2, 3, 4],
+        ));
+        let same_len_diff_bytes = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 10 },
+            vec![9, 9, 9, 9],
+        ));
+        let unique_len = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 10 },
+            vec![7; 17],
+        ));
+        let holder = doc.add_object(dictionary! {
+            "A" => Object::Reference(dup_a),
+            "B" => Object::Reference(dup_b),
+            "C" => Object::Reference(same_len_diff_bytes),
+            "D" => Object::Reference(unique_len),
+        });
+
+        let (images_merged, other_merged) = dedupe_identical_streams(&mut doc);
+        assert_eq!(images_merged, 1);
+        assert_eq!(other_merged, 0);
+        assert!(doc.objects.contains_key(&dup_a));
+        assert!(!doc.objects.contains_key(&dup_b));
+        assert!(doc.objects.contains_key(&same_len_diff_bytes));
+        assert!(doc.objects.contains_key(&unique_len));
+
+        let holder_dict = doc.objects.get(&holder).unwrap().as_dict().unwrap();
+        assert_eq!(
+            holder_dict.get(b"B").unwrap().as_reference().unwrap(),
+            dup_a,
+            "duplicate reference must be rewritten to canonical id"
+        );
     }
 
     #[test]

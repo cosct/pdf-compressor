@@ -89,7 +89,6 @@ impl AppError {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct AppErrorPayload {
     pub code: String,
@@ -236,7 +235,7 @@ mod tests {
     /// keys (GUI locales, CLI JSON consumers). Additions at the end are
     /// fine; a rename or a changed values key is breaking and must bump the
     /// contract consciously. The frontend mirrors this set in
-    /// `frontend/src/locales/{en,zh-CN}.ts` (pinned by locales.spec.ts).
+    /// the native locale catalogs (pinned by the GPUI locale tests).
     #[test]
     fn error_code_taxonomy_is_a_pinned_closed_set() {
         let expectations: [(AppError, &str, &[&str]); 11] = [

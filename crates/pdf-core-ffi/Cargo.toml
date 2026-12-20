@@ -5,6 +5,7 @@ description = "UniFFI mobile wrapper over pdf-core — DTOs, cancel handle, prog
 authors = ["cosct"]
 license = "MIT"
 edition = "2021"
+rust-version = "1.93"
 
 [lib]
 name = "pdf_core_ffi"
@@ -16,8 +17,8 @@ crate-type = ["cdylib", "lib"]
 # default-features = false: keeps the flate2-zlib-ng backend (cmake/C) out of
 # this dependency graph — in an ffi-only build (cargo ndk / cargo test -p)
 # flate2 falls back to lopdf's pure-Rust miniz_oxide backend, so the NDK
-# cross-build needs zero cmake configuration. Workspace-wide builds still see
-# zlib-ng via src-tauri's default-feature request; behavior there is unchanged.
+# cross-build needs zero cmake configuration. Workspace-wide desktop builds
+# still enable zlib-ng through the GUI's default-feature request.
 pdf-core = { path = "../pdf-core", default-features = false, features = [
     "ccitt",
     "subset-fonts",

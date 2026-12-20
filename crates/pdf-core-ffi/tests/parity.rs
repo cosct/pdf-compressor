@@ -236,7 +236,7 @@ fn preset_defaults_pin_the_engine_table() {
     assert_eq!(names, ["conservative", "balanced", "maximum"]);
 
     // Values pinned to the 0.9.0 unified table (see settings.rs and
-    // frontend/src/config/preset-defaults.json — all three must move together).
+    // pdf-core/assets/preset-defaults.json — all three must move together).
     let by_name = |name: &str| {
         presets
             .iter()
@@ -268,12 +268,14 @@ fn preset_defaults_pin_the_engine_table() {
 #[test]
 fn build_features_mirror_the_engine_flags() {
     let features = build_features();
-    // The ffi crate pins the engine to default-off + ccitt + subset-fonts
-    // (its dependency declaration), so the record must say exactly that —
-    // the C decoder paths (jpx, cmyk-cms) are absent on mobile until the
-    // phase-two feature work opts in.
+    // FFI-only mobile builds request ccitt/subset-fonts, but Cargo unifies
+    // engine features when desktop and FFI are tested in one workspace.
+    // The exposed record must mirror the actual engine in either build graph.
+    let engine = pdf_core::build_features();
     assert!(features.ccitt);
     assert!(features.subset_fonts);
-    assert!(!features.jpx);
-    assert!(!features.cmyk_cms);
+    assert_eq!(features.ccitt, engine.ccitt);
+    assert_eq!(features.subset_fonts, engine.subset_fonts);
+    assert_eq!(features.jpx, engine.jpx);
+    assert_eq!(features.cmyk_cms, engine.cmyk_cms);
 }

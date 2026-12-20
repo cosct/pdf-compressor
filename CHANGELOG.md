@@ -2,11 +2,39 @@
 
 本项目的所有显著变更都记录在此文件中。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。日期为提交日期。
 
-## [1.0.0] - 2026-11-16
+## [1.0.0] - 2026-12-20
 
-1.0 是兼容性承诺的生效点：R01–R15 全面审查的可靠性收口 + 安卓原生版
-首个公开版本（P0–P6）。桌面/CLI/Android 共用同一引擎；发布门槛与
-验收证据见 `docs/PLAN-1.0.md` 与 `docs/BENCHMARK.md`。
+1.0 桌面发行改为 **GPUI 原生版本**，完整退役旧 Tauri/Vue 实现与发布入口；
+同时保留 R01–R15 可靠性成果和 Android 原生路线（P0–P6）。桌面/CLI/Android
+共用同一引擎。现有 1.0 tag/草稿的历史记录不等于新 GPUI 已公开；当前发布
+门槛与实际证据见 `docs/PLAN-1.0.md`、`docs/TESTING.md` 和 `docs/BENCHMARK.md`。
+
+### GPUI 唯一桌面实现与独立发行（2026-12-18）
+
+- 使用官方 GPUI 0.3.0 与 kit/component/base 1.0.0；GUI 最低 Rust 1.100。
+  退役 `src-tauri/`、旧 Vue frontend、IPC 绑定及隔离前端预览，保留原视觉截图。
+- 保留原两页布局与现有队列、取消、密码、逐文件参数、预设、quick profile、
+  中英文、主题和结构化通知；修复原生启动/单实例、macOS 文件与 reopen、
+  系统主题变化、恢复前入队及退出持久化。损坏/未来版本 GUI 状态不被默认覆盖。
+- 新 `xtask` 直接构建 GUI/CLI，并生成 deb、AppImage、Arch zst、NSIS、universal
+  app/dmg，以及旧客户端升级所需单根 `.app.tar.gz`。不使用 Tauri bundler。
+  Windows 安装主文件仍为 `app.exe`，不是保留旧程序；CLI 与右键路径兼容。
+- 发布工作流默认手动运行仅产 workflow artifacts；显式上传草稿须 tag/source
+  一致。单一收尾任务检查完整资产、沿用原公钥并生成/独立验证 Minisign 签名、
+  `latest.json` 与签名校验和；缺签名或错误公钥阻断收尾。
+- GPUI 更新页只手动检查和打开固定发布页，不下载、安装或重启；移除误导安装
+  文案。旧 WebView localStorage 队列不自动迁移，已保存预设与快速配置保持。
+- 版本仍以零依赖 `package.json` 为单源，加入 GUI/xtask/Android/双锁（含独立 fuzz 锁）的只读检查。
+  原预设 JSON 原样移入核心测试资产，所有原断言保留，不改变引擎算法。
+- Windows/macOS 原生安装、旧版本原位升级、OS 签名与 Android 真机门槛仍须
+  单独验收，不能以 Linux 包装/无头几何或旧版本截图代替。
+
+### 跨平台复核修复、全套性能优化与架构整理（2026-12-20）
+
+- **跨平台编译与发布阻断修复**：修复 Windows 单实例 `to_ns_name` 借用错、`build.rs` 与 `xtask` 的 `\\?\` verbatim 路径前缀处理、`installer.nsi` 补 `x64.nsh` 与反斜杠归一化、`safe-install.ps1` 闭合花括号/UTF-16LE 升级路径/安全卸载顺序与 `/UPDATE` 覆盖前文件锁等待；macOS 更新归档改名 `PDF.Compressor.app.tar.gz` 避免 GitHub Releases 空格改名导致的 404 与校验失配（内部单根仍保持 `PDF Compressor.app/`），Quick Action 兼容 macOS `/tmp`/`/var` 系统别名；`android.yml` 补全分支与锁触发、`bench.sh` 补 `-p pdf-core`。
+- **运行时安全与交互修复**：`preset-user-config.json` 损坏写保护与便携加载；`SessionOutputs` 单次 `canonicalize()` 消除 TOCTOU；macOS 单实例 `bind`/`chmod` 竞态重试；修复删除任务、分析完成与目录选择异步回调的状态同步与锁保护；补齐四 crate 独立 MSRV 门禁（`pdf-core` 1.88、`xtask` 1.88、`pdf-core-ffi` 1.93、`pdf-compressor-gui` 1.100）；AppImage 按架构过滤且不打入宿主 EGL/Vulkan/Wayland 驱动库，Arch 补齐 `provides`/`conflicts` 与 256×256 图标。
+- **核心引擎与 GPUI 性能优化**：目标大小搜索改为 `CountingWriter` 零分配测长、下界快检与带保护插值收敛、跨轮持久线程池与缓存联动预算、获胜轮结果零重编码提交，实测 20 页大图 2 MB 目标耗时 **7067 → 4113 ms（-41.8%）**、峰值 RSS **1554 → 1013 MiB（-34.8%）**；常规压缩通过流式原子写、每 worker 复用并在编码前释放 `Resizer` 缓冲、按长度分桶去重、字体空候选早退、Form 记忆化、ICC 文档级缓存等实现全线 **-13%～-34%** 提速且主夹具输出逐字节一致（详见 `docs/BENCHMARK.md`）。GPUI 桌面端移除 100 ms 空转轮询改为事件驱动、队列零拷贝与大队列 `uniform_list` 虚拟滚动、进度节流、Dropzone 防抖与旧 GPU 纹理释放、持久化后台序列化及 2 路并发分析。
+- **清理与文档收敛**：移除过时 `spike.rs` 原型与无消费者的 `pdf-core/specta` 特性，将 `view.rs` 单元测试拆出至 `view/view_tests.rs`；删除已退役的历史临时计划/审查文档，将测试与基准事实源收敛至 `docs/TESTING.md` 与 `docs/BENCHMARK.md`。
 
 ### 1.0 可靠性收口（2026-10-02）
 

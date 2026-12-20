@@ -80,6 +80,8 @@ pub struct Job {
     pub use_recommended_settings: bool,
     /// Restored queue settings are protected from the first analysis result.
     pub settings_restored: bool,
+    /// User-edited settings are preserved instead of overwritten when analysis finishes.
+    pub settings_edited: bool,
     /// Session-only; intentionally excluded from persistence.
     pub password: Option<String>,
     pub error: Option<pdf_core::AppErrorPayload>,
@@ -103,6 +105,7 @@ impl Job {
             settings,
             use_recommended_settings: true,
             settings_restored: false,
+            settings_edited: false,
             password: None,
             error: None,
             run_token: 0,
@@ -171,7 +174,7 @@ impl Job {
         }
         self.analysis = Some(analysis);
         self.recommended_settings = recommended;
-        if self.settings_restored {
+        if self.settings_restored || self.settings_edited {
             self.settings_restored = false;
             self.use_recommended_settings = self.settings.comparable_eq(&self.recommended_settings);
         } else {

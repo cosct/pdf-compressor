@@ -468,29 +468,23 @@ fn collect_analysis_signals(
     let sampled_pages = build_analysis_page_sample(page_map);
     signals.inspected_pages = sampled_pages.len();
 
-    for (page_number, page_id) in sampled_pages {
+    for (_page_number, page_id) in sampled_pages {
         ensure_not_cancelled(cancel_flag, "analyze")?;
-        let (page_text_characters, had_text_extraction_error) =
-            extract_page_text_characters(document, page_number);
+        let text_info = inspect_page_text_signals(document, page_id);
         let (page_image_references, direct_image_references) =
             collect_page_image_references(document, page_id);
         let has_images = !page_image_references.is_empty() || direct_image_references > 0;
-        // Extractable characters imply text-showing operators exist — skip
-        // the second content decode for pages where extraction already
-        // produced text.
-        let has_text_showing_ops =
-            page_text_characters > 0 || page_has_text_showing_operations(document, page_id);
-        let has_font_resources = page_has_font_resources(document, page_id);
+        let has_text_showing_ops = text_info.text_characters > 0 || text_info.has_text_showing_ops;
 
-        signals.extracted_text_characters += page_text_characters;
+        signals.extracted_text_characters += text_info.text_characters;
         signals.total_page_image_references +=
             page_image_references.len() + direct_image_references;
 
-        if page_text_characters > 0 {
+        if text_info.text_characters > 0 {
             signals.pages_with_extractable_text += 1;
         }
 
-        if had_text_extraction_error {
+        if text_info.had_extraction_error {
             signals.text_extraction_failures += 1;
         }
 
@@ -502,7 +496,7 @@ fn collect_analysis_signals(
             signals.pages_with_text_showing_ops += 1;
         }
 
-        if has_font_resources {
+        if text_info.has_font_resources {
             signals.pages_with_font_resources += 1;
         }
     }
@@ -566,7 +560,8 @@ fn collect_image_stream_records(
             }
             _ => (None, None),
         };
-        let (is_jpeg, codec_supported) = super::encode::image_codec_class(stream);
+        let (is_jpeg, codec_supported, bilevel_input) =
+            super::encode::image_stream_codec_info(stream);
         let cmyk_declared = matches!(
             stream.dict.get(b"ColorSpace"),
             Ok(Object::Name(name)) if name.as_slice() == b"DeviceCMYK"
@@ -579,7 +574,7 @@ fn collect_image_stream_records(
             is_jpeg,
             codec_supported,
             cmyk_declared,
-            bilevel_input: super::encode::stream_is_bilevel_input(stream),
+            bilevel_input,
         });
     }
 
@@ -682,23 +677,143 @@ fn recommend_max_image_size_px(preset: CompressionPreset, longest_edges: &[u32])
     rounded as u16
 }
 
-fn extract_page_text_characters(document: &Document, page_number: u32) -> (usize, bool) {
-    let mut character_count = 0usize;
-    let mut had_error = false;
+struct PageTextInspection {
+    text_characters: usize,
+    had_extraction_error: bool,
+    has_text_showing_ops: bool,
+    has_font_resources: bool,
+}
 
-    for chunk in document.extract_text_chunks(&[page_number]) {
-        match chunk {
-            Ok(text) => {
-                character_count += text
-                    .chars()
-                    .filter(|character| !character.is_whitespace())
-                    .count();
+/// Inspect one page's fonts, text-showing operators, and extractable non-space
+/// characters in a single content-stream decode (avoiding a second decode on
+/// text-less scanned pages and avoiding a second `get_page_fonts` walk).
+fn inspect_page_text_signals(document: &Document, page_id: ObjectId) -> PageTextInspection {
+    let mut result = PageTextInspection {
+        text_characters: 0,
+        had_extraction_error: false,
+        has_text_showing_ops: false,
+        has_font_resources: false,
+    };
+
+    let fonts = match document.get_page_fonts(page_id) {
+        Ok(fonts) => {
+            result.has_font_resources = !fonts.is_empty();
+            fonts
+        }
+        Err(_) => {
+            result.had_extraction_error = true;
+            BTreeMap::new()
+        }
+    };
+
+    let content_bytes =
+        match document.get_page_content_with_limit(page_id, super::MAX_CONTENT_STREAM_BYTES) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                result.had_extraction_error = true;
+                return result;
             }
-            Err(_) => had_error = true,
+        };
+    let content = match lopdf::content::Content::decode(&content_bytes) {
+        Ok(content) => content,
+        Err(_) => {
+            result.had_extraction_error = true;
+            return result;
+        }
+    };
+
+    // Image-only scanned pages carry no font resources: only check whether
+    // text-showing operators exist in the already-decoded operations.
+    if fonts.is_empty() {
+        result.has_text_showing_ops = content
+            .operations
+            .iter()
+            .any(|op| matches!(op.operator.as_ref(), "Tj" | "TJ" | "'" | "\""));
+        return result;
+    }
+
+    let mut encodings: BTreeMap<Vec<u8>, lopdf::Encoding<'_>> = BTreeMap::new();
+    for (name, font) in fonts {
+        match font.get_font_encoding_with_limit(document, super::MAX_CONTENT_STREAM_BYTES) {
+            Ok(encoding) => {
+                encodings.insert(name, encoding);
+            }
+            Err(_) => {
+                result.had_extraction_error = true;
+            }
         }
     }
 
-    (character_count, had_error)
+    let mut current_encoding: Option<&lopdf::Encoding<'_>> = None;
+    let mut text_buf = String::new();
+    for operation in &content.operations {
+        match operation.operator.as_ref() {
+            "Tf" => match operation.operands.first().and_then(|op| op.as_name().ok()) {
+                Some(font_name) => current_encoding = encodings.get(font_name),
+                None => {
+                    result.had_extraction_error = true;
+                    current_encoding = None;
+                }
+            },
+            "Tj" | "TJ" | "'" => {
+                result.has_text_showing_ops = true;
+                if let Some(encoding) = current_encoding {
+                    text_buf.clear();
+                    if collect_text_operands(&mut text_buf, encoding, &operation.operands).is_err()
+                    {
+                        result.had_extraction_error = true;
+                    }
+                    result.text_characters += text_buf
+                        .chars()
+                        .filter(|character| !character.is_whitespace())
+                        .count();
+                }
+            }
+            "\"" => {
+                result.has_text_showing_ops = true;
+                if let Some(encoding) = current_encoding {
+                    if let Some(string_operand) = operation.operands.get(2) {
+                        text_buf.clear();
+                        if collect_text_operands(
+                            &mut text_buf,
+                            encoding,
+                            std::slice::from_ref(string_operand),
+                        )
+                        .is_err()
+                        {
+                            result.had_extraction_error = true;
+                        }
+                        result.text_characters += text_buf
+                            .chars()
+                            .filter(|character| !character.is_whitespace())
+                            .count();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    result
+}
+
+fn collect_text_operands(
+    text: &mut String,
+    encoding: &lopdf::Encoding<'_>,
+    operands: &[Object],
+) -> lopdf::Result<()> {
+    for operand in operands {
+        match operand {
+            Object::String(bytes, _) => {
+                encoding.write_to_string(bytes, text)?;
+            }
+            Object::Array(items) => {
+                collect_text_operands(text, encoding, items)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn collect_page_image_references(
@@ -860,23 +975,6 @@ fn resolve_dictionary_object<'a>(
         Object::Reference(object_id) => document.get_dictionary(*object_id).ok(),
         Object::Dictionary(dictionary) => Some(dictionary),
         _ => None,
-    }
-}
-
-fn page_has_text_showing_operations(document: &Document, page_id: ObjectId) -> bool {
-    super::decoded_page_content_with_limit(document, page_id, super::MAX_CONTENT_STREAM_BYTES)
-        .is_some_and(|content| {
-            content
-                .operations
-                .iter()
-                .any(|operation| matches!(operation.operator.as_ref(), "Tj" | "TJ" | "'" | "\""))
-        })
-}
-
-fn page_has_font_resources(document: &Document, page_id: ObjectId) -> bool {
-    match document.get_page_fonts(page_id) {
-        Ok(fonts) => !fonts.is_empty(),
-        Err(_) => false,
     }
 }
 

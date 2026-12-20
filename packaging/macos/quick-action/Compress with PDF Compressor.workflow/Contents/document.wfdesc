@@ -25,7 +25,7 @@
 			<key>AMActionParameters</key>
 			<dict>
 				<key>source</key>
-				<string>CLI="@@CLI_PATH@@"
+				<string>CLI='/Applications/PDF Compressor.app/Contents/Resources/binaries/pdf-compressor-cli'
 if [ ! -x "$CLI" ]; then
   osascript -e 'display notification "pdf-compressor-cli not found" with title "PDF Compressor"'
   exit 1

@@ -1,21 +1,19 @@
-# Cargo workspace 根：压缩引擎在 crates/pdf-core（可独立测试/模糊测试/基准），
-# 移动 FFI 包装在 crates/pdf-core-ffi（UniFFI，安卓 Kotlin 绑定），
-# Tauri 桌面壳在 src-tauri，GPUI 桌面壳在 crates/pdf-compressor-gui（重写中，
-# 功能对齐后取代 src-tauri）。全仓库共享根 Cargo.lock，构建/测试/clippy 统一走
-# 根 target/ 与 `cargo <cmd> --workspace`。
+# GPUI is the production desktop shell; CLI and Android share pdf-core.
+# Use --workspace for complete checks, rather than only the default GUI member.
 [workspace]
 resolver = "2"
 members = [
     "crates/pdf-core",
     "crates/pdf-core-ffi",
     "crates/pdf-compressor-gui",
-    "src-tauri",
+    "xtask",
 ]
+default-members = ["crates/pdf-compressor-gui"]
 
 [workspace.lints.rust]
-future-incompatible = "warn"
-nonstandard-style = "warn"
-rust-2018-idioms = "warn"
+future_incompatible = "warn"
+nonstandard_style = "warn"
+rust_2018_idioms = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = 10 }
@@ -38,7 +36,7 @@ debug = false
 
 # Image hot loops (decode/resize/encode) benefit from cross-crate inlining and
 # single-unit scheduling; `strip` keeps the shipped binary lean. No
-# `panic = "abort"` — Tauri's spawn_blocking JoinError handling relies on unwind.
+# panic=abort: worker failures must remain recoverable without aborting the GUI.
 [profile.release]
 lto = "thin"
 codegen-units = 1

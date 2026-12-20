@@ -7,7 +7,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-cargo build --release --bin pdf-compressor-cli
+cargo build --release -p pdf-core --bin pdf-compressor-cli
 cargo build --release -p pdf-core --example cancel_latency
 
 if [[ ! -f target/bench/corpus/manifest.json ]]; then

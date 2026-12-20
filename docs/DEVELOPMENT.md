@@ -1,204 +1,157 @@
 # 开发指南 / Development Guide
 
-本文面向贡献者，覆盖环境搭建、架构总览、代码规范与构建打包。
-For contributors: setup, architecture, testing, conventions, and packaging.
+本文描述 1.0 的原生桌面工程与交付约定；当前范围和门槛见 [开发与验收计划](PLAN-1.0.md)，
+用户功能见 [用户指南](USER-GUIDE.zh-CN.md)，测试体系与最新验证记录见 [测试指南](TESTING.md)，
+性能基线与实测数据见 [性能基准](BENCHMARK.md)，版本历史见 [更新日志](../CHANGELOG.md)。
 
-> 文档地图：用户功能与用法见 [用户指南](USER-GUIDE.zh-CN.md)；测试体系与质量门禁见
-> [测试指南](TESTING.md)；版本历史见 [更新日志](../CHANGELOG.md)。
+> 1.0 只有一个桌面实现：`crates/pdf-compressor-gui`。旧 Vue/Tauri 产品与浏览器预览已退役。
+> CLI、共享预设/quick 配置和 Android 引擎入口继续保留。最新验证计数统一维护在
+> [TESTING.md](TESTING.md)，避免多文档重复记账造成漂移。
 
-## 1. 环境要求
+## 1. 环境与依赖
 
-| 依赖 | 说明 |
+| 依赖 | 约定 |
 | --- | --- |
-| Node.js 22+ / pnpm / Vite+ | 前端统一工具链（`vp` 管 dev/build/test/lint/fmt，vue-tsc 负责 .vue 类型检查） |
-| Rust 工具链 | MSRV：`crates/pdf-core` 为 1.88，`src-tauri` 为 1.93（CI 强制校验） |
-| Tauri 系统依赖 | Linux 需要 `webkit2gtk-4.1`、`gtk3`、`librsvg`、`patchelf`；其他平台见 Tauri 官方文档 |
-| cargo-fuzz（可选） | 模糊测试，需要 nightly 工具链 |
-| cargo-mutants（可选） | 变异测试 |
-| 安卓工具链（可选） | JDK 17 + Android SDK/NDK + `rustup target add aarch64-linux-android x86_64-linux-android` + `cargo install cargo-ndk`（仅构建 `android/` 需要） |
+| Rust 工具链 | 按 crate 独立声明 MSRV（CI 强制校验）：`pdf-core` **1.88**、`xtask` **1.88**、`pdf-core-ffi` **1.93**、`pdf-compressor-gui` **1.100**；日常完整开发与 CI 主腿使用 **1.100.1** |
+| 原生 UI | 官方 `gpui = 0.3.0`、`gpui_platform = 0.3.0`；kit/component 及其 base 使用 1.0.0 同一类型体系，版本由 Cargo.lock 锁定 |
+| C/C++ 与 CMake | core 默认启用 zlib-ng，其 `libz-ng-sys` 必须使用 CMake；可选 OpenJPEG/lcms2 随 release 静态构建，不能称默认构建完全无 C 依赖 |
+| Linux | pkg-config、xcb、xkbcommon/xkbcommon-x11、Wayland、fontconfig、FreeType、EGL/Vulkan 与合适的 GPU 驱动；文件选择使用 desktop portal |
+| Windows | MSVC、Windows SDK（包含 `fxc.exe`）；安装包另需 NSIS/makensis、7-Zip，安全安装 helper 使用 Windows PowerShell 5.1 |
+| macOS | Xcode 命令行工具；universal 包需要 x86_64/aarch64 两个 Rust target、lipo、hdiutil、codesign；Quick Action 使用系统 plutil |
+| Node.js | 仅运行版本同步/检查脚本，`package.json.version` 是人工版本单源；没有 npm 依赖、前端 install/build/test 步骤 |
+| Python/包工具 | 原生工具校验脚本、图像比较及 Arch makepkg 管线按需使用；Deb/AppImage/NSIS/DMG 各有独立工具要求 |
+| 可选测试工具 | cargo-fuzz（nightly）、cargo-mutants、poppler 等，详见 TESTING.md |
+| Android | JDK 17、Android SDK/NDK、cargo-ndk；与原生桌面壳分离，继续通过 UniFFI 共用 core |
+
+kit 中兼容命名的 `gpui-pre` feature 在 1.0.0 选择的是官方 GPUI 0.3.0；它不代表
+恢复 snapshot 包或另一个桌面后端。不要混用不同 GPUI 类型体系或为解决编译错误偷换旧库。
+
+Linux 的发布构建依赖列表以 CI 和实际 ELF 为准。源码明确有字体、Wayland、GLES/Vulkan
+动态加载路径，不能只看 `DT_NEEDED` 漏掉运行库；也不再把 WebKit/GTK webview 当 GUI 必需依赖。
+缺少某平台工具只能报告该平台未验证，不能用其他平台打包成功代替。
+
+## 2. 常用命令
+
+以下是开发/校验入口，不表示本轮均已执行成功。先准备相应工具链和平台依赖。
 
 ```bash
-# 安装 JS 依赖
-pnpm install
+node scripts/sync-version.mjs --check --tag v1.0.0  # 只检查，不改 tag/文件
+node scripts/sync-version.mjs                     # 仅在有意修改 package.json.version 后同步
 
-# 安装可选的 Rust 工具（按需）
-cargo install cargo-fuzz cargo-mutants
+cargo +1.100.1 run --locked -p pdf-compressor-gui --features jpx,cmyk-cms
+cargo +1.100.1 test --locked -p pdf-compressor-gui
+cargo +1.100.1 test --locked --workspace
+cargo +1.100.1 clippy --locked --workspace --all-targets -- -D warnings
+cargo +1.100.1 bench --locked -p pdf-core
+bash scripts/quality-gate.sh
+
+cargo run --locked -p pdf-core --bin pdf-compressor-cli -- analyze <file.pdf>
+cargo run --locked -p pdf-core --bin pdf-compressor-cli -- compress <file.pdf> --preset maximum
+cargo run --locked -p pdf-core --bin pdf-compressor-cli -- compress <file.pdf> --target-size 5MB
+cargo run --locked -p pdf-core --bin pdf-compressor-cli -- compress - --stdout < in.pdf > out.pdf
+cargo run --locked -p pdf-core --bin pdf-compressor-cli -- quick <file.pdf> --grayscale
+cargo run --locked -p pdf-core --bin pdf-compressor-cli -- quick <dir>/ --no-notify
+
+cargo test --locked -p pdf-core-ffi
+scripts/gen-android-bindings.sh --check
+scripts/build-android-libs.sh --release
+(cd android && ./gradlew testDebugUnitTest assembleDebug lintDebug --no-daemon)
 ```
 
-## 2. 常用命令速查
+版本脚本覆盖七个目标：GUI/core/FFI/xtask 四个 Cargo manifest、根 `Cargo.lock`、
+独立 `crates/pdf-core/fuzz/Cargo.lock` 中的本地 core 版本，以及 Android `versionName`。
+`--tag` 必须使用 `vVERSION`，并与人工版本单源一致；它只校验名称，不修改 Git tag。
+主 workspace 只使用根 `Cargo.lock`；fuzz 是独立 workspace，保留自己的锁文件并独立校验锁图。
+不要手工新增根 `[package]` 或另一份主 workspace 锁。Android `versionCode` 的递增仍需独立发布检查。
+
+## 3. 架构与数据边界
+
+```text
+crates/pdf-compressor-gui (GPUI) ─┐
+pdf-compressor-cli ──────────────┼─> crates/pdf-core
+bench / fuzz ───────────────────┘          │
+                                  crates/pdf-core-ffi (UniFFI)
+                                           │
+                                      android/ (Kotlin/Compose)
+xtask/：构建记录 → staging → 原生包 → 载荷验证 → 显式签名元数据
+```
+
+- `crates/pdf-core` 是唯一压缩/分析/预设/quick 配置事实源，不依赖 UI。文件/字节的分析、
+  压缩与目标搜索公共 API 以及 `CompressionSettings(Overrides)`、`CompressionPreset`、
+  `MAX_INPUT_BYTES`、错误/结果类型保持共享；CLI、GUI、FFI 不复制算法或内置预设表。
+- core 内部分层仍为 `pdf/compressor.rs`（文档编排）、`encode.rs`（图像处理）、
+  `search.rs`（逐图搜索缓存/探测/物化）、`target_size.rs`（搜索入口）、
+  `workers.rs`（共享有界作用域线程池）。引擎加固细节保留在下文。
+- `crates/pdf-compressor-gui` 直接调用 core。`AppView`/job/scheduler 管任务、最多 2 路并发分析与
+  并发压缩调度、取消和 generation 检查；`app/view/` 管布局、皮肤和交互绑定（单元测试独立在
+  `app/view/view_tests.rs`）。大队列（>16 项）使用 GPUI `uniform_list` 虚拟滚动；Toast 过期与
+  外部路径排空为纯事件驱动（无空闲轮询）；进度刷新按节流合并；持久化 JSON 格式化在防抖后的
+  后台线程执行，退出时同步落盘。密码只留在会话内存。
+  成功输出经 `SessionOutputs` 登记（单次 `canonicalize()` 查白名单消除 TOCTOU），打开/定位仅对当前会话实际生成的产物开放并在后台执行。
+- 原生设置页的 quick 卡复用 core 预设加载、迁移和原子写入；与 CLI 共用
+  `quick-profile.json`、`preset-user-config.json`。两者在损坏或加载失败时均启用写保护，
+  禁止普通保存静默覆盖，需重载或显式恢复默认解除保护；保存/重置全局预设后即时同步右侧 quick 视图。
+  颜色模式以 grayscale/bilevel 字段组合表达，目标大小单位只在界面换算。
+- 原生队列使用自己的 `gui-state.json`，只保存允许的路径/任务设置/外观字段，不保存密码。
+  **不自动迁移旧 WebView/localStorage 队列**；共享 core 配置继续使用既有迁移链。
+  安装器不删除旧用户配置、旧队列数据或压缩输出。
+- 原生译文由 `locales/en.yml`、`locales/zh-CN.yml` 编译嵌入；错误/进度采用 `code + values`，
+  展示时翻译，不从英文错误句子反推结构化字段。路径、技术 reason/detail 和未知码 fallback 原样保留。
+- `xtask` 是原生交付工具，不是另一层业务壳；它不安装软件、不执行更新或发布到远程。
+
+### 一次压缩请求
+
+1. 原生视图/CLI 解析输入，调用 core 合并设置（overrides > 显式载荷 > 预设默认，并夹紧范围）。
+2. 原生后台任务带取消标志和任务代际，按预算有界调度；取消请求已收到不等于任务/最终提交已结束。
+3. 按目标大小选 `compress_pdf_to_target_size`，否则选 `compress_pdf_with_progress`；
+   字节入口沿用同一核心路径，不重复实现搜索与编码。
+4. core 发进度、检查取消；界面只接受仍属于当前任务的结果。原子提交前仍需取消检查。
+5. 只有确实写出的输出才登记/启用打开按钮；不写更大结果、旧目标保留和独占临时文件纪律见下文。
+
+### Android 与 FFI（保留的工程约定）
+
+`pdf-core-ffi` 锁定 UniFFI 0.32.1，提供分析、压缩、目标搜索、取消/进度和预设/构建能力 DTO；
+移动入口前置 512 MiB 与 PDF 头检查。它关闭 core 默认特性，避免桌面 zlib-ng/CMake 构建路径进入
+cargo-ndk；桌面 GUI/CLI 继续使用默认特性。错误分类与字符串闭集测试不因换桌面框架而丢弃。
+
+Kotlin 绑定仍生成到 `android/app/src/main/uniffi/`，`--check` 比对 freshness；Gradle 每个 variant
+有自己的 Rust/JNI 输出，缺 NDK/ABI 库失败，不借用另一个 variant 的产物。单文件 SAF、会话密码、
+DataStore、WorkManager 顺序链、前台服务、分享 URI 与取消 generation 约定继续维护。
+Android 的旧本地/设备记录见 PLAN-1.0 的历史附录；不能据此声称新 API/设备或原生桌面已验收。
+release APK 签名与桌面 minisign 分离，workflow 工件默认提供未签名 APK；F-Droid 元数据仍需独立校验。
+本地签名与独立校验和示例（桌面 `SHA256SUMS` 不覆盖 Android APK）：
 
 ```bash
-pnpm run dev                  # 仅启动前端（浏览器预览，无原生能力）
-pnpm run tauri dev            # 完整桌面应用开发模式（推荐日常使用）
-pnpm run check                # 前端格式化 + lint + 类型检查（oxfmt/oxlint/tsgo）
-pnpm test                     # 前端单元测试（vp test，Vitest 引擎）
-pnpm run build                # 前端类型检查（vue-tsc）+ 生产构建（vp build）
-
-cargo test --workspace       # Rust 单元 + 集成测试 + bindings 再生成
-cargo clippy --workspace --all-targets -- -D warnings   # CI 同款 lint
-cargo bench -p pdf-core      # 压缩性能基准（criterion）
-
-cargo run -p pdf-core --bin pdf-compressor-cli -- analyze <file.pdf>
-cargo run -p pdf-core --bin pdf-compressor-cli -- compress <file.pdf> --preset maximum
-cargo run -p pdf-core --bin pdf-compressor-cli -- compress <file.pdf> --target-size 5MB
-cargo run -p pdf-core --bin pdf-compressor-cli -- compress - --stdout < in.pdf > out.pdf  # 管道模式
-cargo run -p pdf-core --bin pdf-compressor-cli -- quick <file.pdf> --grayscale   # 后台模式（右键集成用）
-cargo run -p pdf-core --bin pdf-compressor-cli -- quick <dir>/ --no-notify       # 目录递归批量
-
-cargo test -p pdf-core-ffi                     # ffi 层宿主钉子（parity/错误映射/取消/预检/strings）
-scripts/gen-android-bindings.sh --check        # Kotlin 绑定 freshness 门禁（CI 同款）
-scripts/build-android-libs.sh [--release]      # cargo-ndk 交叉编译 cdylib → android jniLibs
-cd android && ./gradlew assembleDebug          # 安卓 APK（preBuild 自动跑上一行）
+apksigner sign --ks <keystore> --out pdf-compressor_<ver>_android.apk \
+  android/app/build/outputs/apk/release/app-release-unsigned.apk
+sha256sum pdf-compressor_<ver>_android.apk > pdf-compressor_<ver>_android.apk.sha256
+gh release upload v<ver> pdf-compressor_<ver>_android.apk pdf-compressor_<ver>_android.apk.sha256 --clobber
 ```
 
-> 前端代码在 `frontend/` 子目录（`index.html` / `src` / `public` / `vite.config.ts` / `tsconfig*`）。
-> pnpm 脚本经 `vp -C frontend` 以该目录为根运行；依赖与脚本仍由根 `package.json` 统一管理。
+## 4. 测试与视觉证据
 
-## 3. 架构总览
+完整质量门、最新测试计数与本机实测状态统一维护在 **[TESTING.md](TESTING.md)**；
+性能基准与优化前后数据见 **[BENCHMARK.md](BENCHMARK.md)**。
+测试 fixture 共用 `crates/pdf-core/src/testutil.rs`，不复制确定性生成器，也不把重复 feature 轮次相加成独立总数。
 
-```
-┌─────────────────────────────┐       ┌──────────────────────────────┐
-│  前端 (frontend/, Vue 3 + TS) │  IPC  │  桌面壳 (src-tauri, Tauri 2) │
-│  App.vue ─ 主视图/设置视图    │ ◄───► │  commands.rs（14 个命令）     │
-│  usePdfCompressor（核心状态）│ typed │  任务注册表 / 输出路径白名单    │
-└─────────────────────────────┘  IPC  └──────────────┬───────────────┘
-                                                      │ 直接调用
-                                        ┌─────────────▼──────────────┐
-                                        │ 引擎 (crates/pdf-core)      │
-                                        │ analyzer / compressor /     │
-                                        │ target_size / settings      │
-                                        └──────────────┬──────────────┘
-                                                       │ 字节入口（含 0.11.x 的
-                                                       │ analyze 字节孪生）
-                                        ┌─────────────▼──────────────┐
-                                        │ FFI (crates/pdf-core-ffi)  │
-                                        │ UniFFI DTO/取消/进度/错误   │
-                                        └──────────────┬──────────────┘
-                                                       │ uniffi-bindgen（入库）
-                                        ┌─────────────▼──────────────┐
-                                        │ 安卓 (android/, Kotlin +    │
-                                        │ Compose；PdfEngine 协程壳)  │
-                                        └────────────────────────────┘
+原始参考截图保留在 `docs/screenshots/`；当前原生视觉测试入口是 `src/test_support.rs` 与
+`app/view/visual.rs`。旧浏览器参考入口与早期 `spike.rs` 原型均已移除。
+
+```bash
+# 显式跑真实字体 + 原生 renderer 的 opt-in 截图；输出目录必须为全新空绝对路径
+PDF_COMPRESSOR_VISUAL_OUT="/absolute/new-empty/native-visual" \
+  cargo +1.100.1 test --locked -p pdf-compressor-gui --features jpx,cmyk-cms \
+  app::view::visual::capture_ -- --ignored --nocapture --test-threads=1
 ```
 
-### 移动层（安卓，2026-09-22 起接入）
-
-- **`crates/pdf-core-ffi`**：UniFFI 包装 crate（`uniffi` 钉 `=0.32.1`）。暴露
-  `analyze`/`compress`/`compress_to_target`（全部阻塞式 + `FfiCancelHandle` +
-  `FfiProgress` 回调）、`preset_defaults()`（直读 Rust 预设表事实源）、
-  `build_features()` 与 `ping()`；512 MiB 移动输入预检与 `%PDF-` 头嗅探在 ffi
-  层前置。错误经 `From<AppError>` 折叠为 8 变体的 `FfiError`（Io/Opener/Config
-  壳层码并入 `Engine{detail}`）。依赖 pdf-core 时关默认特性——flate2 因而回落到
-  lopdf 的 miniz_oxide 纯 Rust 后端，`cargo ndk` 交叉构建零 cmake 配置；
-  桌面构建走 pdf-core 默认特性（`flate2-zlib-ng`），行为不变。
-- **绑定纪律**：`scripts/gen-android-bindings.sh` 用库模式（宿主 cdylib +
-  uniffi-bindgen）生成 Kotlin 到 `android/app/src/main/uniffi/`（入库）；
-  `--check` 供 CI 做 freshness diff（同 `bindings.ts` 的纪律）。ffi crate 的
-  宿主测试含 strings.xml 闭集 parity 钉子。
-- **`android/`**：Gradle KTS + Compose 单模块。每个 variant 注册独立 Rust 任务，
-  由 AGP generated jniLibs source 接入 `scripts/build-android-libs.sh --out-dir ...`；
-  debug/release 输出分离，缺少 NDK 或任何 ABI 库立即失败；
-  UniFFI Kotlin 经 JNA 加载 `libpdf_core_ffi.so`。构建前置：
-  JDK 17 + Android SDK/NDK + `rustup target add aarch64-linux-android
-  x86_64-linux-android` + `cargo install cargo-ndk`，然后
-  `cd android && ./gradlew assembleDebug`。
-- **MVP 单文件流（Phase 3）**：SAF 选档 → 分析 → 预设面板（`Auto` 跟随引擎
-  推荐 + 三预设 chip，附图片质量滑杆与边长上限简化面板）→ 压缩（进度 +
-  取消）→ SAF 保存 / FileProvider 分享（`cache/shared/` + content:// 授权）。
-  密码重试只存会话内存。设置持久化走 DataStore（预设选择、主题、语言），
-  主题经 `Theme.AppCompat.DayNight` + appcompat 夜间模式、语言经
-  `AppCompatDelegate.setApplicationLocales`（pre-33 由
-  `AppLocalesMetadataHolderService` 自动存回）落地。流程状态收进
-  `CompressViewModel`，旋转与主题/语言切换触发的 Activity 重建不丢
-  选档/进度/结果。
-- **批量队列（Phase 4）**：WorkManager 唯一工作链（一文件一 request，
-  顺序执行），前台服务通知进度；输出目录 `ACTION_OPEN_DOCUMENT_TREE`
-  持久化授权，单项失败不连坐（success 载荷带错误文案）；条目名称/顺序
-  存 `QueueMetaStore`（DataStore，WorkInfo 不暴露 inputData），随
-  WorkManager DB 同步清理。加密 PDF 在队列里标错——密码交互只走
-  单文件流。
-- **桌面对齐（Phase 5）**：目标大小 chip 走 `compressToTarget`；分析
-  详情展开（置信度/覆盖率/推荐参数/notices，量纲 0–100）；最近文件
-  （persistable URI，cap 10）；`ACTION_SEND` 收分享（singleTask，
-  瞬时授权即读即弃）；结果页有回 Idle 的「选择其他 PDF」。
-- **发布工程（Phase 6）**：CI `android.yml`——ffi 宿主测试、绑定
-  freshness（`gen-android-bindings.sh --check`）、双 ABI
-  `assembleDebug` + `lintDebug`。release.yml 的 verify-version 纳入
-  ffi crate、`versionName` 与 Cargo.lock；`build-android-artifacts`
-  产**未签名** release APK（workflow 工件，签名留本地，Play 之前
-  不建 CI 签名）。本地签名直发与校验和刷新：
-
-  ```bash
-  apksigner sign --ks <keystore> --out pdf-compressor_<ver>_android.apk \
-    android/app/build/outputs/apk/release/app-release-unsigned.apk
-  gh release upload v<ver> pdf-compressor_<ver>_android.apk --clobber
-  gh release download v<ver> --dir release-assets --clobber
-  rm -f release-assets/SHA256SUMS
-  (cd release-assets && for f in *; do sha256sum "$f"; done) > ../SHA256SUMS
-  gh release upload v<ver> SHA256SUMS --clobber
-  ```
-
-  release 构建的两处坑已钉住：`proguard-rules.pro` 保 JNA/UniFFI
-  不被 R8 移除；`lint.xml` 豁免生成绑定的 NewApi（`Class.forName`
-  运行时探测 + JNA 回退，API 26–32 无崩溃路径）。F-Droid 元数据
-  草稿在 `packaging/fdroid/`（未过 fdroidserver 验证）。
-
-### 分层规则
-
-- **`crates/pdf-core`**：纯 PDF 引擎，不依赖 Tauri/UI。公共 API 只有
-  `analyze_pdf_with_progress`、`analyze_pdf_bytes_with_progress`（0.11.x 字节
-  孪生，供 ffi 层）、`compress_pdf_with_progress`、
-  `compress_pdf_bytes_with_progress`（+`BytesCompressionOutcome`，管道字节入口）、
-  `compress_pdf_to_target_size`、`compress_pdf_bytes_to_target_size`、
-  `CompressionSettings(Overrides)`、`CompressionPreset`（预设表事实源）、
-  `MAX_INPUT_BYTES`、`migrate_cmyk_default_flip` 与错误/模型类型，
-  在 `src/lib.rs` 统一导出。四个前端共享它：Tauri 应用、`pdf-compressor-cli`、criterion 基准、cargo-fuzz
-  （+安卓经 pdf-core-ffi，第五个）。
-  引擎内部分层：`pdf/compressor.rs`（文档编排与批量调度）、`pdf/encode.rs`（单图
-  编解码：跳过启发式/解码/缩放/JPEG 重编码/软蒙版）、`pdf/search.rs`（目标大小搜索
-  状态：逐图缓存与探测/物化）、`pdf/target_size.rs`（搜索调度与入口）、
-  `pdf/workers.rs`（共享有界作用域线程池，图片优化与探测轮共用）。
-- **`src-tauri`**：薄 IPC 壳。命令解析请求、合并设置、注册取消标志、`spawn_blocking`
-  调引擎、把输出路径登记进 `SessionOutputRegistry`（`open_path`/`reveal_path_in_folder`
-  只接受本会话产物，防止 IPC 沦为“打开任意文件”的原语）。
-- **前端**：无 Pinia，状态集中在单例 composable `usePdfCompressor`
-  （队列、逐任务设置、并发调度、取消、localStorage 持久化）。
-  `frontend/src/lib/bindings.ts` 是 tauri-specta 生成的类型化 IPC 层（勿手改）；
-  `frontend/src/lib/tauri.ts` 在其上封装进度通道归一化与浏览器降级。
-
-### 一次压缩请求的数据流
-
-1. 前端调用生成的 binding → Tauri IPC → `commands::compress_pdf`。
-2. 命令解析路径、过滤 `target_size_bytes`、经 `CompressionSettings::from_sources`
-   合并设置（优先级：overrides > payload > preset 默认值，并夹紧范围）。
-3. 注册 `AtomicBool` 取消标志 → `spawn_blocking` → 按是否设置目标大小路由到
-   `compress_pdf_to_target_size`（内存中二分搜索质量/边长）或 `compress_pdf_with_progress`。
-4. 进度经 `tauri::ipc::Channel<ProgressUpdate>` 回传；引擎内 `ensure_not_cancelled` 轮询取消。
-5. 输出写为 `<原名>__optimized-<preset>.pdf`（重名追加数字后缀），响应登记输出路径。
-
-## 4. 测试体系
-
-完整的测试金字塔、质量门禁（PSNR 下限/真实语料快照）、模糊与变异测试的运行方式和新测试约定，见 **[测试指南](TESTING.md)**。速查：
-
-| 层 | 命令 |
-| --- | --- |
-| 前端单元 + lint/类型 | `pnpm test` / `pnpm run check` |
-| 引擎单元 + 集成 + CLI + 桌面壳 + bindings 再生成 | `cargo test --workspace` |
-| 基准 | `cargo bench -p pdf-core` |
-| 模糊测试 | `cd crates/pdf-core && cargo +nightly fuzz run pipeline`（JPX 解码路径另有 `jpx` target） |
-| JPX feature 配置的测试/clippy | `cargo test -p pdf-core --features jpx` / `cargo clippy -p pdf-core --features jpx -- -D warnings`（CI 有独立步骤） |
-| 变异测试 | `cd crates/pdf-core && cargo mutants` |
-| PSNR 质量门禁 | `cargo test -p pdf-core --lib preset_quality` |
-| 真实语料快照 | `PDF_COMPRESSOR_QUALITY_CORPUS=<dir> cargo test -p pdf-core --lib real_corpus` |
-
-夹具共享：`crates/pdf-core/src/testutil.rs` 提供确定性图片/JPEG/CCITT 生成器
-（`deterministic_rgb_image`/`gradient_rgb_image`/`fixture_rgb_image`/`encode_jpeg`/
-`encode_ccitt_g4`/`encode_ccitt_g3_1d`/`luma_psnr_db`），由 `testutil` feature
-控制，经 crate 对自身的 dev-dependency 只在测试/基准/示例中启用（resolver = "2"
-保证不泄漏进正常构建）。集成测试、两个 bench 与 `examples/make_fixture.rs` 共用它，
-不要在各处复制生成器。
+每张原生图须记录 CSS 尺寸、DPR、实际字体解析/栅格验证、控件 bounds、fixture 和输入动作。
+过滤矩阵不能零匹配成功；真实字体或 renderer 不可用必须失败，不退回假字体。交互/焦点测试要激活窗口。
+截图输出和测试配置都要隔离，不能触碰日常配置；新增交互图放独立目录，不覆盖常规页面或原图。
+图像比较可使用 `scripts/compare-gpui-visual.py` 的裁剪/叠图/ICC→sRGB 路径，不能用全图总分掩盖局部问题。
+真实渲染不自动证明布局、字体、焦点、模糊/遮罩等视觉等价；未复核差异必须保留为待验收事项。
 
 ### 引擎加固要点（维护者备忘）
+
 
 - **lopdf 0.45 是硬要求**（0.45.0 于 2026-09-13 升级并全门禁回归）：0.38 的
   `save_modern` 会把第 2 个及以后的 ObjStm 分配在
@@ -239,14 +192,13 @@ cd android && ./gradlew assembleDebug          # 安卓 APK（preBuild 自动跑
   的确定性纯函数，探测估计与物化编码保持字节一致（`target_size_search_produces_reproducible_output`
   钉死这一点）。
 - **灰度/G4 设置链路**：`grayscale: bool` + `bilevel_codec: BilevelCodec`（"jpeg"/"ccitt-g4"
-  字符串上 IPC 线格式；**0.10.0 起默认 ccitt-g4**，配置 v3 迁移把 ≤0.9 物化的
-  then-default `"jpeg"` 重置为缺省）；GUI 的“色彩模式”三态选择在 `CompressionSettingsPanel`
-  里映射成这对字段（黑白 = grayscale+G4；quick 面板的 `colorModeOf` 自 0.10.0 要求
+  字符串序列化格式；**0.10.0 起默认 ccitt-g4**，配置 v3 迁移把 ≤0.9 物化的
+  then-default `"jpeg"` 重置为缺省）；GUI 的“色彩模式”三态选择在 `app/settings.rs` 与原生设置视图
+  里映射成这对字段（黑白 = grayscale+G4；quick 原生面板自 0.10.0 要求
   grayscale **且** g4 才算黑白——默认 g4 不得把彩色档读回成黑白）。CLI 为 `--grayscale` /
   `--bilevel g4`（后者已入 `split_quick_inputs` 的 `VALUE_FLAGS`）。
 - **quick 模式配置档案**（`quick_profile.rs`）：`<os-config-dir>/pdf-compressor/
-  quick-profile.json`，GUI 设置视图的“右键快速压缩”区块写入（`load_quick_profile`/
-  `save_quick_profile` 命令），CLI `quick` 子命令读取。字段优先级：显式 CLI 参数 >
+  quick-profile.json`，GUI 设置视图的“右键快速压缩”区块写入（复用 core 的加载与原子保存函数），CLI `quick` 子命令读取。字段优先级：显式 CLI 参数 >
   配置档案 > 内置默认（`CompressionSettingsOverrides::or_else` 逐字段回落）；档案缺失或
   损坏时 quick 静默回退默认值（stderr 警告），绝不因配置失败。面板里选择预设（含
   自定义预设）会把该预设的参数物化进档案——预设的百分比边长按共享参考边
@@ -254,7 +206,7 @@ cd android && ./gradlew assembleDebug          # 安卓 APK（preBuild 自动跑
   逐文件分析参考。
 - **预设档案**（`PresetProfilePayload` / `preset-user-config.json`）：每个预设携带完整
   参数组（质量、最大边长百分比、四个开关、灰度/双级编解码）。旧配置文件只有两个
-  字段也能解析——新增字段全为可选，由前端 sanitize 回填内置默认。
+  字段也能解析——新增字段全为可选，按 core 解析与原生视图校验回填内置默认。
 - **目标大小搜索**（`target_size.rs`）：经典二分求“适配预算的最高质量”；整个质量范围
   失败才收缩边长，且新边长下 `hi` 重置为触发塌缩的质量（不是用户质量）。best-effort
   兜底取“estimate 最小的探测参数”。**中间探测轮的 materialize 禁止 renumber**——
@@ -265,10 +217,10 @@ cd android && ./gradlew assembleDebug          # 安卓 APK（preBuild 自动跑
   放行并通知（输出为明文）；未给密码的用户密码文档报 `PasswordRequired`
   （`error.passwordRequired`），给了但错误报 `WrongPassword`（`error.wrongPassword`——lopdf
   加载期直接 Err `InvalidPassword`，在 `load_document` 映射）。GUI 在选中任务的错误为这两
-  个码时弹 `PasswordPromptDialog`，提交后带密码重跑分析（密码仅会话内存，永不进持久化队
+  个码时弹原生密码对话框（`app/view/overlays.rs`），提交后带密码重跑分析（密码仅会话内存，永不进持久化队
   列）；CLI 为 `--password`（quick 模式一个密码作用于整批，注意 shell 历史可能记录）。
 - **不写更大输出**（`compressor.rs::save_and_build_response_with_renumber`）：先在内存
-  序列化再比较原件，未胜出时不落盘、`output_path` 置空（前端据此禁用打开/显示），
+  序列化再比较原件，未胜出时不落盘、`output_path` 置空（原生视图据此禁用打开/显示），
   并附 `compress.warning.outputNotSmaller` 通知。
 - **通用流去重**（`compressor.rs::dedupe_identical_streams`）：全字典等价 + 内容逐字节
   相等才合并（lopdf `Dictionary` 是 IndexMap 保插入序，指纹/校验都做了序无关处理；
@@ -321,8 +273,8 @@ cd android && ./gradlew assembleDebug          # 安卓 APK（preBuild 自动跑
     CMYK 的 ICC
   profile 不随行（通道数已不符），但 ICC 字节在解析阶段提取随 `ImageTask` 携带
   到 worker（与 JBIG2 globals 同款预解析模式，仅 cms 构建提取，4MiB 上限）。
-- **JPX（JPEG 2000）解码**（`jpx.rs`，feature `jpx` **默认关**，保持默认构建纯
-  Rust；桌面 release 与 AUR 包开启，src-tauri 经 `--features jpx` 转发）：走
+- **JPX（JPEG 2000）解码**（`jpx.rs`，feature `jpx` **默认关**，减少默认编解码依赖；桌面 GPUI/CLI release 与 AUR 包以
+  `--features jpx,cmyk-cms` 启用）：走
   `jpeg2k` crate（0.10，MIT/Apache）→ `openjpeg-sys` 1.0.x（BSD-2）——**vendored
   OpenJPEG 用 `cc` crate 编译并静态链接**，无运行时 libopenjp2 需要随安装包分发
   （2026-09 spike 结论）。注意：默认构建并非纯 Rust——workspace 的
@@ -368,7 +320,7 @@ cd android && ./gradlew assembleDebug          # 安卓 APK（preBuild 自动跑
   `assets/jbig2-scan.bin`（`scripts/make-jbig2-fixture.sh` 再生并打印页尺寸）；
   无许可可用的编码器可派生独立像素真值，保真锚点是 poppler 渲染对比门禁。
   **输出侧维持 JBIG2 门禁结论（2026-08 备忘录）**：G4 仍是唯一双级出口。
-- **线性化（Fast Web View）暂缓**：lopdf 0.44 的 `SaveOptions::linearize` 是**空壳**——
+- **线性化（Fast Web View）暂缓**：lopdf 0.45 的 `SaveOptions::linearize` 仍是**空壳**——
   `save_with_options` 完全忽略该标志（writer 无任何 hint 表/首页分区逻辑，仅
   `object_stream.rs` 里有个“已是线性化文档”的读取侧判断）。自研需按 PDF 32000
   Annex F 实现 hint 流与对象分区，属多周工程；等 lopdf 上游实现或单独立项。
@@ -405,179 +357,22 @@ cd android && ./gradlew assembleDebug          # 安卓 APK（preBuild 自动跑
   （2026-09 调研备注：subsetter 0.2 即支持 CFF 轮廓并把 SID 键控转 CID 键控，
   无需新依赖、无 JBIG2 式许可障碍，据此把 CFF 子集化提进 0.6.0 实现。）
 
-CI（`.github/workflows/ci.yml`）在每次 push/PR 执行：前端测试+类型检查+构建、
-Rust clippy `-D warnings` + 测试、两个 MSRV 检查、60s 模糊测试、依赖审计
-（cargo audit + pnpm audit）。
+## 5. 代码与兼容性约定
 
-### 测试约定
+- Rust lints 由根 workspace 统一，日常与 CI 使用 `--locked`；GUI 依赖升级必须同时复核 controls、
+  platform、assets 的类型体系，不能只修到“能编译”就宣称功能/视觉等价。
+- 新业务能力先在 core 落地并测试，GUI/CLI/FFI 只作适配。用户可见文案进原生两份 locale，
+  后台结果保持结构化错误和取消边界；输出所有权与配置失败恢复不得靠界面补丁绕过。
+- preset/quick 默认值来自 core，共用百分比边长和绝对覆盖语义；任何默认值变更须记录迁移，
+  不能把“接口/格式兼容”误写为所有历史默认值被冻结。
+- 测试禁止使用真实用户配置/密码/输出；下载文件各用新空目录，脚本在别处，Python 读取用 `-I`。
+  保存/清理只处理自身明确拥有的文件，不按名称前缀扫用户目录。
 
-- 前端测试在 `frontend/src/**/__tests__/*.spec.ts`，`lib/tauri` 一律 mock，只测状态转换。
-- 引擎集成测试用 `tests.rs` 顶部的 fixture 生成器构造 PDF，不依赖外部文件。
-- 新增 Tauri 命令：改 `commands.rs` → `cargo test --workspace` 再生成 bindings → 前端经
-  `frontend/src/lib/tauri.ts` 封装调用，禁止组件直接 `invoke`。
-
-## 5. 代码规范与约定
-
-- **Rust**：workspace 级 clippy（`Cargo.toml [workspace.lints]`），CI 以 `-D warnings` 执行；
-  `redundant_clone`/`too_many_arguments` 等为 deny。提交前本地跑一遍同款命令。
-- **TypeScript/Vue**：`pnpm run build` 内含 vue-tsc 类型检查；组件内 props down / emits up，
-  业务状态只进 `usePdfCompressor`。
-- **i18n**：所有用户可见文案进 `frontend/src/locales/{en,zh-CN}.ts`，两份文件 key 必须一致；
-  后端文案用 code（如 `compress.warning.targetSizeMissed`）+ values 传参，前端
-  `backendMessages.ts` 负责本地化与回退（en 缺失时回退 backend `fallback` 文本）。
-- **注释**：模块头双语（英/中）说明职责，函数注释只写“为什么”。
-- **版本**：`package.json` 是唯一版本源，改版本后运行 `pnpm run sync-version`
-  同步到 `tauri.conf.json` 与 `src-tauri/Cargo.toml`。
-
-## 6. 构建与打包
-
-```bash
-pnpm run build        # 前端生产包（frontend/dist/）
-pnpm run tauri build  # 桌面安装包（Windows: NSIS）
-pnpm run tauri:build  # 安装包 + 便携版可执行文件（scripts/postbuild-portable.mjs）
-pnpm run tauri:arch   # 安装包 + Arch zst 包（release/bundle/archlinux/，scripts/build-arch-bundle.sh）
-```
-
-- Linux（Arch）：AUR 二进制包 `pdf-compressor-bin`（模板在 `packaging/archlinux/`），
-  source 指向 GitHub Release 的 `pdf-compressor_<版本>_amd64.pkg.tar.zst`——release
-  workflow 的 `arch-package` 作业在 archlinux:base-devel 容器里跑与本地
-  `pnpm run tauri:arch` 相同的 `scripts/build-arch-bundle.sh` 管线产出该 zst，随后
-  自动填 pkgver/sha256、再生成 `.SRCINFO` 推送到 AUR（secret `AUR_SSH_PRIVATE_KEY`，
-  详见 `packaging/archlinux/README.md`）。
-- Release 流程见 `.github/workflows/release.yml`；主二进制与产物命名约定（`app` /
-  `pdf-compressor-cli`、右键菜单指向）见该 workflow 的 NSIS 载荷冒烟注释与
-  `packaging/archlinux/README.md`。
-
-### 文件管理器右键集成（三平台）
-
-| 平台 | 机制 | 位置 |
-| --- | --- | --- |
-| KDE Dolphin | KIO ServiceMenu（系统级，随包安装） | `packaging/servicemenus/` |
-| GNOME Nautilus / Nemo | Scripts 菜单（用户级，`packaging/nautilus/install.sh` 安装；Arch 包把脚本放在 `/usr/share/pdf-compressor/nautilus/`） | `packaging/nautilus/` |
-| Windows 资源管理器 | NSIS 安装钩子在安装时写 `SystemFileAssociations\.pdf\shell` 注册表子菜单，卸载时删除；调用随包分发的 CLI | `packaging/windows/context-menu.nsh` |
-| macOS 访达 | Quick Action（用户级，`packaging/macos/quick-action/install.sh` 安装到 `~/Library/Services`） | `packaging/macos/quick-action/` |
-
-Windows/macOS 的 CLI 经 `tauri.release*.conf.json` 的 `resources` 随应用分发（release CI
-先构建再复制进 `src-tauri/binaries/`；本地 `tauri build` 不要求该文件存在，故资源声明放在
-release overlay 而非主配置）。
-
-### 应用内更新（plugin:updater）
-
-- 公钥固化在 `tauri.conf.json` 的 `plugins.updater.pubkey`；**私钥不在仓库**——本机生成于
-  `~/.tauri/pdf-compressor-updater.key`（minisign 格式，无口令），**必须备份**，丢失即永远
-  无法再签发更新。发布时 CI 从 GitHub secret `TAURI_SIGNING_PRIVATE_KEY`（及可选的
-  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）读取并签名，`latest.json` 由 tauri-action 附着到
-  release。前端入口在设置页 `UpdaterPanel`（手动检查、确认后下载、重启应用）。
-- 生成新密钥对：`pnpm exec tauri signer generate -w ~/.tauri/pdf-compressor-updater.key`
-  （换钥 = 所有旧版本收不到新更新，慎重）。
-
-## 7. 开发常见问题
-
-- **浏览器预览里 Browse 按钮不可用 / 拖拽拿不到路径**：预期行为。原生能力检测用
-  `hasNativeCommands()`（内部 `isTauri()`），浏览器模式自动降级；要验证原生交互请用
-  `pnpm run tauri dev`。
-- **改了命令签名后前端类型报错**：运行 `cargo test --workspace` 再生成 bindings 并提交。
-- **压缩后文件没变小**：先看分析结果 `documentKind`（text-native 压缩空间有限）、
-  是否无内嵌图片、或图片不可行动（Crypt 恒跳过；JPX/CCITT/JBIG2 按形状门禁处理，
-  JPX 需 feature——默认构建跳过，release/AUR 包已开启；CMYK 默认保持原样，需
-  开 `cmyk_conversion` 或灰度模式（release 包开启后经 lcms/矩阵校准转换，源码
-  默认构建为朴素公式）；符号压缩的 JBIG2 文本页可能本来就比 G4
-  重编码更小，"不写更大输出"会正确拒绝）。
-- **目标大小模式未达标**：引擎最多尝试 12 轮（`MAX_ATTEMPTS`），产出“当前可达的最小结果”并返回
-  `compress.warning.targetSizeMissed` 提示；前端以警告 toast + 状态卡 notes 呈现。
-- **`cargo bench` 名字冲突**：基准每轮使用独立临时目录，避免 100 次重名上限。
-
-## 8. 版本路线
-
-> 2026-10-02 更新：1.0 当前范围以 [开发与验收计划](PLAN-1.0.md) 为准，
-> 包含桌面、CLI、Android 的 R01–R15 可靠性修复。下方 2026-09 的路线与
-> “全部非功能/Android 后置”论述是历史决策，已由新计划替代；兼容性和弃用原则继续有效。
-
-### 0.11.0 计划：审查收口专项（2026-09-18 立项）
-
-双份独立审查 + 逐项核验（41 条论断 38 条属实、6 条亲手复现）的收口
-计划，个人项目单版本落地：输入健壮性（两条可复现崩溃 + 解压/分配
-DoS 面）、target-size 三连、前端取消/密码/预设契约、发布链断言与
-供应链钉扎、文档合规批量。全文见 [PLAN-0.11.0.md](PLAN-0.11.0.md)；
-落地后 1.0 观察期重新计时。剩余收口项（CLI 退出码、capabilities 收窄、
-同步命令迁移、分析取消、CMYK APP14 调查等）已全部纳入 1.0 计划的前置
-清单，随 0.11.0 一并落地；1.0 落地工作文档（触发条件状态、前置收口
-清单、走查、发布 checklist）：[PLAN-1.0.md](PLAN-1.0.md)。
-
-0.10.0 主题：**转码质量收口 + 1.0 清障**——近双级内容默认无损出口，
-兼容性面盘点补钉。依赖现代化已随 0.9.0 发布后落地（2026-09-13）：
-lopdf 0.45（解析加固 + writer xref 修复，全门禁回归无碍；线性化写出
-上游仍无）；CI actions v7 对齐 + vue/@types-node/happy-dom/vite-plus
-小版本清账（vite-plus 须连带 catalog `vite` 别名同步到 0.3.1，单独一半
-会让 vue-tsc 崩溃）；criterion 0.8（bench-only）。TypeScript 7 暂缓：
-vue-tsc 3.3.11 无法驱动原生移植版（ERR_PACKAGE_PATH_NOT_EXPORTED），
-等 vue-tsc 适配（dependabot #10 保持开放）；vp check 的 tsgolint 腿
-只覆盖 .ts 的 type-aware lint、不含 .vue 完整诊断，不能替代 vue-tsc。
-
-### P0：双级转码质量（近双级默认 G4，0.7.1 遗留专项）✅ 已落地（2026-09-16）
-
-- **机制（2026-09-13 查明）**：`jbig2_scan_transcodes_and_renders_identically`
-  实测 ≈18.6dB 的损失不是解码问题——hayro-jbig2 解码是精确的，而是
-  `BilevelCodec` 默认 `Jpeg`（settings.rs：`_ => Self::Jpeg`），
-  近双级平面（midtone ≤ 5%）默认走 JPEG 重编码，锐利文本边缘的
-  振铃主导 luma PSNR；G4 出口只服务于显式黑白模式与 `--bilevel g4`。
-- **落地（2026-09-16）**：默认翻转 `Jpeg → CcittG4` + 三项语义修正——
-  (a) 双级路由只作用无色平面（彩色保 JPEG 保色），`converts_cmyk` 的
-  隐式条件收窄为仅灰度请求；(b) 声明灰度流（DeviceGray/ICC N=1）解码
-  后折回亮度（解码器上采样伪影，无损），灰度 DCT 扫描可达 G4 出口；
-  (c) 双级分类移到缩放前 + 搜索轮 memo（分类不依赖缩放激进度/轮次）。
-  配置迁移 v2→v3 照 0.8.0 模式；GUI 预设表/quick 面板三态模型/CLI 帮助
-  同步。搜索交互实测：G4 赢则无损转码、赢不了（符号压缩 JBIG2）则
-  原样保留、强制预算下 G4@塌缩边粘滞（不再回退 JPEG）。
-- **验收**：引擎 163（默认）/188（jpx,cmyk-cms）+ CLI 19 + e2e 11 +
-  壳 12 + 前端 65 全绿；新增钉子——jbig2 默认原样保留（字节恒等 +
-  渲染 PSNR 无穷）、彩色平面解耦钉（DeviceRGB 保持）、显式 jpeg 退出
-  钉、紧预算 G4 粘滞钉；强制转码门禁翻断言为 G4@塌缩边（≈17.6dB，
-  损失纯降采样无振铃）；迁移测试双侧（v2 jpeg 重置 / v3 显式保留）。
-
-### P1：1.0 兼容性盘点（补钉 + 声明条件）✅ 补钉已落地（2026-09-16）
-
-- **面 → 钉住测试映射（盘点结论）**：
-  - pdf-core 公共 API（6 入口函数 + 设置/结果类型 + `MAX_INPUT_BYTES` +
-    迁移助手）：四个消费者（Tauri 壳、CLI、bench、fuzz）编译级钉住，
-    破坏即编译失败；e2e 起真进程钉 CLI 二进制。
-  - 14 个 IPC 命令与 payload 字段：specta bindings 再生比对（`cargo
-    test --workspace` 内建测试）钉签名。
-  - 错误码 taxonomy（12 个 `error.*` 码 + values 键集）：**新增双侧钉**
-    ——`error.rs` 的 `error_code_taxonomy_is_a_pinned_closed_set`
-    （每变体的码与 values 键）+ `locales.spec.ts` 的
-    `localizes exactly the backend error-code taxonomy`（前端 locale
-    键闭集镜像）。此前双侧均无集中钉死。
-  - CLI 进程契约（子命令/旗标/退出码/流纪律）：`cli_e2e` 11 项（0.9.0）。
-  - 配置文件（preset-user-config v1→v3、quick-profile v1→v3）：
-    迁移测试双侧（重置 then-default / 保留显式选择），v3 随 P0 落地。
-  - GUI 队列 restore（localStorage）：逐字段容错既有 + **新增**
-    pre-0.8 legacy 形态综合测试（缺全部新字段 → 全部回填当前默认，
-    无 undefined/NaN 泄漏进压缩请求）。
-  - updater `latest.json`：发行链路（tauri-action 签名产物），无引擎
-    侧可钉面——1.0 声明时按发行说明核验。
-- **0.x 行为变化台账（1.0 声明的诚实性附件）**：0.8.0 CMYK 默认翻转
-  （v1→v2 迁移）；0.9.0 CLI 预设统一（质量/百分比语义）；0.10.0 双级
-  默认 G4（v2→v3 迁移，含 `--bilevel g4` 隐式灰度坍缩语义移除——等效
-  路径 `--grayscale`）。1.0 承诺 forward compat，不追溯声称 0.x 无变化。
-- **1.0 声明条件（节奏）**：0.10.0 发布后 ≥1 个观察周期无兼容性
-  回报 + 盘点缺口清零（本轮补钉后无已知缺口）；1.0 本体无功能承诺，
-  为成熟度声明。
-
-历史收口：0.6.0（JPX 解码、CMYK opt-in、JBIG2 输入）；0.7.0（CMYK 真转换
-lcms2 + JPX 边缘补全）；0.7.1（二次审查 9 项 + globals 去重）；0.8.0（CMYK
-默认翻转 + feature-off 拒绝偏色转换 + 配置 v1→v2 迁移 + CLI 管道模式/目录
-递归 + fmt 基线与 CI 加固；发布后补：quick 去重、旗标硬化、app 特性腿、
-README/用户指南通俗化）；**0.9.0（工程深水区 + 诚实性：e2e 钉契约 →
-双管道合并 → 预设单一事实源 + 构建能力感知 + 分析器设置感知 + 管道
-`--target-size`；CI checkout@v5、AUR 双包定夺保留、mutants-diff.sh）；**0.10.0（转码质量收口 + 1.0 清障：近双级默认 G4 + 语义解耦 + v2→v3 迁移 + 错误码 taxonomy 双侧钉死；lopdf 0.45、actions v7、criterion 0.8、rustls RUSTSEC 修复）**。
-详见 CHANGELOG 0.9.0 条目；关键工程事实：
-
+### 补充引擎兼容性记录
 - **预设表**唯一事实源在 `pdf-core/src/pdf/settings.rs` 的
   `CompressionPreset`（质量 72/60/46、上限 84/68/52%、conservative 保留
-  元数据、maximum 子集化字体），与 `frontend/src/config/preset-defaults.json`
-  逐值镜像（`preset_table_is_the_single_source_of_truth` 钉死）——改一侧
-  必须同步另一侧与用户指南表格。上限语义为"文档最大图边的百分比"，
+  元数据、maximum 子集化字体）。GUI/CLI 直接读取 core 的预设事实源，
+  不再维护前端 JSON 镜像；修改默认值须同步配置迁移与用户指南。上限语义为"文档最大图边的百分比"，
   `resolve_max_image_size_px` 在两条压缩入口（含目标搜索）加载文档后解析；
   `--max-edge` 与保存了像素的旧 quick 档案走绝对覆盖。
 - **双入口核心** `compress_document`（compressor.rs）：输入源（文件/字节）
@@ -586,8 +381,8 @@ README/用户指南通俗化）；**0.9.0（工程深水区 + 诚实性：e2e �
   `compress_pdf_bytes_to_target_size`）。
 - **e2e 契约**在 `crates/pdf-core/tests/cli_e2e.rs`：改 CLI 的进程级行为
   （流纪律、退出码、stdin 限量、互斥报错）必须同步更新；2GiB 超限探针
-  默认 `#[ignore]`（`cargo test --test cli_e2e -- --ignored` 手动跑）。
-- **诚实性三件**：`build_features` 命令（specta 注册）暴露构建能力，GUI
+  默认 `#[ignore]`（`cargo test -p pdf-core --test cli_e2e -- --ignored` 手动跑）。
+- **诚实性三件**：core 的编译特性提供构建能力，GUI
   对 feature-off 构建的 CMYK 开关给提示；`analyze_pdf_with_progress` 接受
   可选设置上下文（预估按调用方开关计算，None = 默认姿态）；分析器/压缩器
   共享 `document_max_image_edge` 参考边扫描。
@@ -597,16 +392,19 @@ README/用户指南通俗化）；**0.9.0（工程深水区 + 诚实性：e2e �
   通知断言解析结果）。
 - **AUR 双包定夺（P2 复审）**：保留 `-bin` + 源码包双维护——源码包服务
   AUR 社区偏好，aur-publish 工作流已同时渲染两份模板，边际成本极低；
-  tauri-project-structure 技能模板已同步修正（其"源码包已弃用"表述过时）。
+  两份模板均使用原生 GPUI/CLI 与相同安装布局。
 
-- **CMYK APP14 极性（2026-09-20 调查定论，PLAN-1.0 §3.2 B1）**：zune-jpeg
+- **CMYK APP14 极性（2026-09-20 调查定论，旧 1.0 计划中的 B1 历史记录）**：zune-jpeg
   与 poppler 的 DCTStream 一样，在解码内对 Adobe APP14 标记的 4 分量流做
   反转——引擎拿到的 CMYK 平面永远是明文 ink（0=无墨），Photoshop 产出的
   反转存储不会被误读。双夹具（明文/反转存储，make-cmyk-app14-fixture.sh
   确定性再生）与像素级钉子 `adobe_app14_cmyk_polarity_matches_poppler`
   钉死该约定；cmyk.rs 的两处历史矛盾注释已改写。
 
-### 维持暂缓（2026-09-16 逐项复核，事实均已核实）
+
+### 引擎暂缓项：保留的历史技术边界
+
+以下保留 2026-09-16 的核验依据；不是对 2026-12-18 全部上游状态的再次审计。解锁仍须新源码/真实语料证据。
 
 - **线性化（Fast Web View）**：
   - 事实：lopdf 0.45.0 源码复核——`SaveOptions::linearize` 字段存在但
@@ -669,7 +467,11 @@ README/用户指南通俗化）；**0.9.0（工程深水区 + 诚实性：e2e �
     按"诚实性"原则，无法验证的合规声明不可发布。
   - 零用户请求；解锁条件：明确的归档场景需求 + 可用的校验路径。
 
-### 依赖健康（随版本例行）
+
+### 依赖健康：历史追踪与当前复核义务
+
+下面是 2026-09 的锁定与供应链记录，日期/版本仅描述当时状态。发布前须按当前 Cargo.lock、vendor 源码和上游安全公告重新复核；cargo audit 没有条目不能证明没有 C 库 CVE。
+
 
 - lopdf 0.45.0（2026-09-13 升级）：上游本版带 xref 解析限界与解析失败重建
   类加固，降低同类深嵌套/畸形结构的风险面（RUSTSEC-2026-0187 补丁版为
@@ -689,59 +491,114 @@ README/用户指南通俗化）；**0.9.0（工程深水区 + 诚实性：e2e �
   临时关闭 release/AUR 的 `jpx` feature。复查记录：2026-09-20 复查一次，
   index 最高仍为 1.0.12（vendored 2.5.3），上游未发修复版——维持追踪。
 
-### 1.0 计划（成熟度声明，2026-09-16 评估；0.10.0 已于当日发布）
 
-**定位**：1.0 不是功能版本——是兼容性承诺的生效点与对外稳定声明。
-全部内容为声明/文档/走查，不携带新功能。
+## 6. 原生构建与打包
 
-**触发条件（观察期具体化）**：
-- 0.10.0（2026-09-16 发布）后 **≥2 周**无兼容性/正确性回报；期间若
-  出现 0.10.x patch，以其收敛后重新计时。
-- 信号源：GitHub issues / release 评论 / AUR 评论。2026-09-16 盘点：
-  三处全零（0.9.0 六天约 15 次资产下载、AUR 双包零票）——无负信号
-  但样本小，观察期以时间维度为主。
-- 兼容性盘点缺口已清零（0.10.0 P1 的面→测试映射）。
+```bash
+cargo +1.100.1 run --locked -p xtask -- paths --target x86_64-unknown-linux-gnu
+cargo +1.100.1 run --locked -p xtask -- build --target x86_64-unknown-linux-gnu
+cargo +1.100.1 run --locked -p xtask -- stage --target x86_64-unknown-linux-gnu
+cargo +1.100.1 run --locked -p xtask -- bundle --target x86_64-unknown-linux-gnu --format all
+cargo +1.100.1 run --locked -p xtask -- verify --target x86_64-unknown-linux-gnu --format all
+# package 串联 build/stage/bundle/verify；本地默认不生成已签名发布元数据
+cargo +1.100.1 run --locked -p xtask -- package --target x86_64-pc-windows-msvc --format nsis
+cargo +1.100.1 run --locked -p xtask -- package --target universal-apple-darwin --format all
+```
 
-**1.0 内容（全部非功能）**：
-1. **兼容性承诺文档化**：README（双语）新增 Stability 节——1.x 系列
-   向后兼容的面：pdf-core 公共 API、14 个 IPC 命令与 payload 字段、
-   CLI 子命令/旗标/退出码/流纪律（cli_e2e 钉死）、12 个错误码与
-   values 键（双侧钉死）、配置文件格式 v3+（迁移链测试钉死）。
-   破坏性变更只随 major，经弃用窗口（先双写 + 警告至少一个 minor）。
-2. **默认值不冻结的边界说明**：承诺的是接口/格式兼容，不是行为默认
-   值冻结——诚实性修正与 bug 修复仍可改默认，一律走配置迁移模式
-   （0.8/0.10 两次先例）并在 CHANGELOG 显著标注。
-3. **升级走查**：0.9/0.10 → 1.0 的 updater 路径实测（比较语义已核实
-   2026-09-16：updater 按 semver `remote > current` 判定，0.10→1.0
-   正常推送）+ 五类安装产物的新装路径（deb/AppImage/dmg/NSIS/zst）。
-4. **CHANGELOG 1.0 条目**：成熟度声明 + 0.x 行为变化台账引用（P1 的
-   台账）+ 里程碑回顾（0.5→1.0 时间线）。
-5. **弃用流程**写入本节：面清单中任何一项的变更 = 先在 0.x minor
-   双写并发出 `deprecation` 通知/日志，major 才移除。
+`build/stage/bundle/package/verify` 采用 `--target TRIPLE`；打包/验证格式为
+`all|deb|appimage|nsis|dmg|app-tar`，不是任意 triple/任意扩展名。mac universal 构建两个真实 target 再合并。
+`paths` 返回 JSON。CI 显式设置 `CARGO_TARGET_DIR`；本地从 Cargo metadata 解析，不硬编码仓库 `target/`。
+工作目录为 `<target_directory>/xtask`，stage 为 `stage/<target>`，产物为 `dist`；
+已有 stage/output 只在明确 `--force` 时替换，不能清空任意旧目录。`stage` 不重新编译，且须验证构建记录和布局；
+`bundle`/`verify` 检查最终载荷，而不是只检查文件存在、后缀或 setup 文件名。
 
-**弃用流程（1.0 起生效的正式流程）**：兼容面清单（README "Stability" 节）
-中任何一项需要变更时——
+| 类型 | 1.0 资产名 |
+| --- | --- |
+| Debian | `PDF.Compressor_1.0.0_amd64.deb` |
+| AppImage | `PDF.Compressor_1.0.0_amd64.AppImage` |
+| Windows NSIS | `PDF.Compressor_1.0.0_x64-setup.exe` |
+| macOS DMG | `PDF.Compressor_1.0.0_universal.dmg` |
+| macOS 更新归档 | `PDF.Compressor.app.tar.gz`（避免 GitHub Releases 空格改名；内部单一根目录仍为 `PDF Compressor.app/`） |
+| Arch | `pdf-compressor_1.0.0_amd64.pkg.tar.zst` |
 
-1. 在最近的 minor 版本引入新形态并**双写**：旧形态继续工作，同时产生
-   `deprecation` 级通知（GUI toast / CLI stderr JSON 的 `notices` 数组），
-   文案指明替代物与计划移除的 major 版本；
-2. 双写期**至少一个 minor**（建议两个，照顾 AUR/包管理器的滞后）；
-3. 移除只发生在 major（2.0），CHANGELOG 的破坏性变更节显式列出；
-4. 配置文件类的变更额外走既有迁移链模式（v3→v4…），迁移测试覆盖旧
-   形态的双向钉死（保留显式选择 / 重置 then-default）。
+产品名仍为 PDF Compressor，identifier 为 `com.cosct.pdfcompressor`。Linux 布局保持
+`/usr/bin/pdf-compressor` 与 `/usr/bin/pdf-compressor-cli`；mac CLI 保持
+`PDF Compressor.app/Contents/Resources/binaries/pdf-compressor-cli`；Windows 主程序仍安装为
+`app.exe`，CLI 为 `binaries\pdf-compressor-cli.exe`。图标在 `packaging/icons/`，法律文本在
+`packaging/licenses/`，完整 Apache/Lucide 许可证与项目 LICENSE/THIRD-PARTY-NOTICES 随包交付。
 
-1.0 的落地工作文档（触发条件状态、走查清单、发布 checklist）：
-[PLAN-1.0.md](PLAN-1.0.md)。
+### Linux 本机产物与 ABI 边界
 
-**明确不进 1.0**：
-- **安卓**——**1.x 首项**，已立项：走**原生路线**（Kotlin + Compose UI，
-  Rust 引擎经 UniFFI 零改动复用；2026-09-20 决策，替代先前的 tauri
-  mobile 变体评估）。分阶段计划、接口设计与风险清单见
-  [PLAN-android.md](PLAN-android.md)；与桌面 1.0 观察期互不阻塞。
-- **TypeScript 7**：vue-tsc 适配前不可达（#10 保持开放）。
-- **暂缓项全部维持**（理由见上节，上游/许可解锁前不动）。
+本机 Linux 构建的 AppImage 仅随包携带用户态依赖（不打入宿主 `libEGL`/`libvulkan`/`libwayland-client`），
+Arch 包包含 `provides`/`conflicts` 与三档图标（32/128/256），均保持 unsigned（不生成生产签名 manifest）。
+本机 ELF 的 **GLIBC floor 为 2.44**，不能宣称 Ubuntu 22.04 通用兼容；官方 CI 须在旧 baseline 上独立构建验证。
+部署工具内置旧 strip 不支持 RELR，经固定源码确认使用 `NO_STRIP` 保留依赖部署与 RPATH。
+最新构建与载荷验证结果见 [TESTING.md](TESTING.md)。
 
-**1.x 路线**：安卓原生版（[PLAN-android.md](PLAN-android.md)：spike →
-ffi crate → 骨架 → MVP → 队列 → 对齐桌面 → 发布）；TS7 跟踪 vue-tsc；
-壳层集成测试债（mutation-log.md）随 1.x 补；其余 issue 驱动。
+### Windows 独立安装器
 
+`packaging/windows/installer.nsi` 只接受四个构建 define：`VERSION`、`PAYLOAD_DIR`、
+`OUTPUT_FILE`、`ICON_FILE`。它显式复制 GPUI/CLI 与拥有的法律文本，不依赖旧模板/hooks，不递归复制未知载荷。
+`app.rc` 的 icon group/版本资源使用 ID 1；native build 提供 ICON_FILE、VERSION_STRING、VERSION_COMMA。
+
+当前用户默认保留旧安装目录；旧登记通过 HKCU 两 registry views 的严格元数据/路径/实际 PE 信息发现，
+不猜卸载 key，不执行旧 uninstaller。`/P` 是 passive，不是 PID；`/S /UPDATE /R /ARGS` 保留旧 updater 语义。
+可选 `/PID=<decimal>` 必须在 `/ARGS` 前，helper 持有同一进程 handle、核对实际 executable 恰为
+该安装路径 `app.exe` 后才终止；禁止按 `app.exe` 镜像名扫杀。删除仅限 marker-owned 固定文件、
+匹配的快捷方式/注册表值和空目录，不删除用户配置、输出或任意旧目录。
+这些是实现边界；新/旧真实 Windows 产物的升级、重启参数和卸载仍需 Windows 基线实测。
+
+### Arch 与文件管理器集成
+
+```bash
+bash scripts/build-arch-bundle.sh --gui /absolute/stage/pdf-compressor \
+  --cli /absolute/stage/pdf-compressor-cli --output-dir /absolute/target/xtask/dist \
+  --target x86_64-unknown-linux-gnu
+bash packaging/nautilus/test-install.sh
+```
+
+Arch 脚本只消费已有 amd64 GPUI/CLI，从根 package.json 取版本并校验 GUI manifest/metadata；
+默认路径从 Cargo target_directory 解析。明确 staged-only 输入时可在无 Cargo 容器打包，不下载依赖或重编译。
+原始输入脚本的 ELF/布局检查不是发布来源证明；正式包必须使用同一已验证源码构建的 GUI/CLI。
+AUR `-bin`/源码两模板及 `.SRCINFO` 同步维护，源码包保留 CMake，去掉前端构建与 WebKit 依赖。
+
+| 平台 | 机制与所有权 |
+| --- | --- |
+| KDE Dolphin | KIO ServiceMenu 随系统包安装 |
+| Nautilus/Nemo | 完整五个 CLI 脚本及 install.sh 随包放 `/usr/share/pdf-compressor/nautilus/`；用户明确执行安装，支持 `--scripts-dir`/`--dry-run`，只卸载拥有的脚本 |
+| Windows Explorer | 自有 NSIS macros 写当前用户 PDF 子菜单；不改 PDF 默认 open verb，清理须匹配实际 CLI/安装路径 |
+| Finder | Quick Action 用户级安装；plutil 写 plist，Bash `%q` 引用 CLI，支持 `--services-dir`/`--dry-run`，不递归删除未知 workflow 文件 |
+
+脚本测试使用临时绝对目录，不在真实 Nautilus/Services 目录执行。包管理器与 xtask 不替用户安装这些用户级入口。
+
+## 7. 发布与更新的信任边界
+
+`packaging/release.json` 保存产品/路径/固定 Releases URL、旧更新公钥等元数据。
+原生更新仅在用户手动检查时请求有界清单并比较版本，打开固定项目 Releases；不自动下载、安装、
+退出或重启，不把清单中任意 URL 当执行目标。清单 signature 非空不是验签成功，也不是系统身份签名。
+
+release workflow 支持 `workflow_dispatch`：默认只构建 workflow artifacts，不签名或改草稿。
+只有显式 `upload_to_draft=true`（或授权的 tag push 发布分支）进入签名/草稿分支；tag 指向的 commit
+必须等于构建源码，且只能创建/替换 draft，不能覆盖 public release。试跑不能 push、retag 或 publish。
+
+签名工具使用固定 SHA 校验的 minisign 0.12；`xtask finalize` 在所有六类真实资产齐全后，
+独立验签并生成 latest.json、签名与 SHA256SUMS。本地 package 不假造签名，也不把测试 fixture 当发布产物。
+旧环境变量 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 保留以维护既有信任链，
+它们不是框架依赖；私钥不得提交、打印或经命令行暴露，口令仅经私有 stdin 交给 signer。
+缺私钥时不能生成新签名，既有签名必须经固定公钥验证；换公钥是独立兼容性决策。
+四类 updater 资产保持旧 outer-base64 signature 线格式，DMG/Arch 由已签名的 SHA256SUMS 覆盖，
+不生成会被 pacman 误认成 OpenPGP 的 `.pkg.tar.zst.sig`。
+
+没有提供 Windows Authenticode 或 Apple Developer ID/公证；macOS ad-hoc codesign 仅满足本地执行结构，
+**不是开发者身份签名**。Gatekeeper/SmartScreen、旧客户端实际验签/安装、真实 Win/Mac 烟测都不能标为已通过。
+Android keystore/APK 签名独立，workflow 的未签名 APK 不是可公开发布的签名成品。
+
+## 8. 常见问题与边界备忘
+
+- 最新自动回归、真实渲染、MSRV 与本地打包验证记录统一见 [TESTING.md](TESTING.md)，
+  待完成的三平台实机与发布门槛统一见 [PLAN-1.0.md](PLAN-1.0.md)。
+- 压缩没有变小时，先查 `documentKind`、可行动图片、feature 能力和通知；符号压缩的 JBIG2 可能本来
+  就比 G4 更小，core 正确保持原样。目标大小未达标是 best-effort，不保证每份 PDF 都可满足预算。
+- 取消 ACK 不等于最终提交已停止；保留缓存限额不等于解析、单图、GPU 或进程总 RSS 的硬上限。
+- 文件模式输出通过 `atomic_file::write_stream_checked` 流式写入临时文件并在提交前复查取消，
+  失败或未变小时保留旧目标并清理本次临时文件。

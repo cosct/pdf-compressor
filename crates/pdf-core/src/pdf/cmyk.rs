@@ -72,10 +72,10 @@ pub(crate) fn cmyk_samples_to_rgb(samples: &[u8], icc_profile: Option<&[u8]>) ->
     #[cfg(not(feature = "cmyk-cms"))]
     {
         let _ = icc_profile;
-        let mut rgb = Vec::with_capacity(samples.len() / 4 * 3);
-        for sample in samples.as_chunks::<4>().0 {
-            let [red, green, blue] = cmyk_to_rgb(sample[0], sample[1], sample[2], sample[3]);
-            rgb.extend_from_slice(&[red, green, blue]);
+        let pixels = samples.as_chunks::<4>().0;
+        let mut rgb = vec![0u8; pixels.len() * 3];
+        for (sample, out) in pixels.iter().zip(rgb.as_chunks_mut::<3>().0) {
+            *out = cmyk_to_rgb(sample[0], sample[1], sample[2], sample[3]);
         }
         rgb
     }
@@ -99,37 +99,76 @@ mod calibrated {
     /// truncate-after-clip output rounding. This is the calibration target
     /// for profile-less CMYK: renderers without a configured default CMYK
     /// profile (pdftoppm, out of the box) interpret device CMYK this way.
+    #[inline]
     fn calibrated_cmyk_to_rgb(cyan: u8, magenta: u8, yellow: u8, key: u8) -> [u8; 3] {
-        let c = f64::from(cyan) / 255.0;
-        let m = f64::from(magenta) / 255.0;
-        let y = f64::from(yellow) / 255.0;
-        let k = f64::from(key) / 255.0;
+        const INV_255: f64 = 1.0 / 255.0;
+        let c = f64::from(cyan) * INV_255;
+        let m = f64::from(magenta) * INV_255;
+        let y = f64::from(yellow) * INV_255;
+        let k = f64::from(key) * INV_255;
         let (c1, m1, y1, k1) = (1.0 - c, 1.0 - m, 1.0 - y, 1.0 - k);
-        let mut r = c1 * m1 * y1 * k1;
+
+        // Shared pair products replace 42 redundant multiplications across the
+        // 15 non-zero SWOP corner terms while preserving poppler's exact values.
+        let (cm00, cm01, cm10, cm11) = (c1 * m1, c1 * m, c * m1, c * m);
+        let (yk00, yk01, yk10, yk11) = (y1 * k1, y1 * k, y * k1, y * k);
+
+        let mut r = cm00 * yk00;
         let mut g = r;
         let mut b = r;
-        // The 16 corner terms of a SWOP-fitted CMYK→RGB matrix, unrolled
-        // exactly as poppler's `cmykToRGBMatrixMultiplication`.
-        let mut term = |cc: f64, mm: f64, yy: f64, kk: f64, dr: f64, dg: f64, db: f64| {
-            let x = cc * mm * yy * kk;
-            r += dr * x;
-            g += dg * x;
-            b += db * x;
-        };
-        term(c1, m1, y1, k, 0.1373, 0.1216, 0.1255);
-        term(c1, m1, y, k1, 1.0, 0.9490, 0.0);
-        term(c1, m1, y, k, 0.1098, 0.1020, 0.0);
-        term(c1, m, y1, k1, 0.9255, 0.0, 0.5490);
-        term(c1, m, y1, k, 0.1412, 0.0, 0.0);
-        term(c1, m, y, k1, 0.9294, 0.1098, 0.1412);
-        term(c1, m, y, k, 0.1333, 0.0, 0.0);
-        term(c, m1, y1, k1, 0.0, 0.6784, 0.9373);
-        term(c, m1, y1, k, 0.0, 0.0588, 0.1412);
-        term(c, m1, y, k1, 0.0, 0.6510, 0.3137);
-        term(c, m1, y, k, 0.0, 0.0745, 0.0);
-        term(c, m, y1, k1, 0.1804, 0.1922, 0.5725);
-        term(c, m, y1, k, 0.0, 0.0, 0.0078);
-        term(c, m, y, k1, 0.2118, 0.2119, 0.2235);
+
+        let x = cm00 * yk01;
+        r += 0.1373 * x;
+        g += 0.1216 * x;
+        b += 0.1255 * x;
+
+        let x = cm00 * yk10;
+        r += x;
+        g += 0.9490 * x;
+
+        let x = cm00 * yk11;
+        r += 0.1098 * x;
+        g += 0.1020 * x;
+
+        let x = cm01 * yk00;
+        r += 0.9255 * x;
+        b += 0.5490 * x;
+
+        r += 0.1412 * (cm01 * yk01);
+
+        let x = cm01 * yk10;
+        r += 0.9294 * x;
+        g += 0.1098 * x;
+        b += 0.1412 * x;
+
+        r += 0.1333 * (cm01 * yk11);
+
+        let x = cm10 * yk00;
+        g += 0.6784 * x;
+        b += 0.9373 * x;
+
+        let x = cm10 * yk01;
+        g += 0.0588 * x;
+        b += 0.1412 * x;
+
+        let x = cm10 * yk10;
+        g += 0.6510 * x;
+        b += 0.3137 * x;
+
+        g += 0.0745 * (cm10 * yk11);
+
+        let x = cm11 * yk00;
+        r += 0.1804 * x;
+        g += 0.1922 * x;
+        b += 0.5725 * x;
+
+        b += 0.0078 * (cm11 * yk01);
+
+        let x = cm11 * yk10;
+        r += 0.2118 * x;
+        g += 0.2119 * x;
+        b += 0.2235 * x;
+
         // poppler's dblToByte truncates after clipping — keep that exact
         // rounding so the matrix matches the renderer sample-for-sample.
         let to_byte = |value: f64| -> u8 { (value.clamp(0.0, 1.0) * 255.0) as u8 };
@@ -137,11 +176,10 @@ mod calibrated {
     }
 
     pub(super) fn samples_to_rgb(samples: &[u8]) -> Vec<u8> {
-        let mut rgb = Vec::with_capacity(samples.len() / 4 * 3);
-        for sample in samples.as_chunks::<4>().0 {
-            let [red, green, blue] =
-                calibrated_cmyk_to_rgb(sample[0], sample[1], sample[2], sample[3]);
-            rgb.extend_from_slice(&[red, green, blue]);
+        let pixels = samples.as_chunks::<4>().0;
+        let mut rgb = vec![0u8; pixels.len() * 3];
+        for (sample, out) in pixels.iter().zip(rgb.as_chunks_mut::<3>().0) {
+            *out = calibrated_cmyk_to_rgb(sample[0], sample[1], sample[2], sample[3]);
         }
         rgb
     }
@@ -150,21 +188,56 @@ mod calibrated {
     /// replaced — kept for the fidelity tests to diff against.
     #[cfg(test)]
     pub(super) fn naive_samples_to_rgb(samples: &[u8]) -> Vec<u8> {
-        let mut rgb = Vec::with_capacity(samples.len() / 4 * 3);
-        for sample in samples.as_chunks::<4>().0 {
-            let [red, green, blue] = cmyk_to_rgb(sample[0], sample[1], sample[2], sample[3]);
-            rgb.extend_from_slice(&[red, green, blue]);
+        let pixels = samples.as_chunks::<4>().0;
+        let mut rgb = vec![0u8; pixels.len() * 3];
+        for (sample, out) in pixels.iter().zip(rgb.as_chunks_mut::<3>().0) {
+            *out = cmyk_to_rgb(sample[0], sample[1], sample[2], sample[3]);
         }
         rgb
+    }
+}
+
+/// Compact fixed-size cache key for ICC profile transforms: length, full-stream
+/// FxHash64, plus head/tail slices to make accidental collisions negligible
+/// without cloning or double-hashing megabyte profiles in `TRANSFORMS`.
+#[cfg(feature = "cmyk-cms")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct IccProfileKey {
+    len: usize,
+    hash: u64,
+    head: [u8; 16],
+    tail: [u8; 16],
+}
+
+#[cfg(feature = "cmyk-cms")]
+impl IccProfileKey {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        use rustc_hash::FxHasher;
+        use std::hash::Hasher as _;
+
+        let mut hasher = FxHasher::default();
+        hasher.write(bytes);
+        let mut head = [0u8; 16];
+        let mut tail = [0u8; 16];
+        let n = bytes.len().min(16);
+        head[..n].copy_from_slice(&bytes[..n]);
+        tail[..n].copy_from_slice(&bytes[bytes.len() - n..]);
+        Self {
+            len: bytes.len(),
+            hash: hasher.finish(),
+            head,
+            tail,
+        }
     }
 }
 
 #[cfg(feature = "cmyk-cms")]
 fn lcms_cmyk_to_rgb(samples: &[u8], profile_bytes: &[u8]) -> Option<Vec<u8>> {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::hash_map::Entry;
 
     use lcms2::Transform;
+    use rustc_hash::FxHashMap;
 
     let pixels = samples.len() / 4;
     if pixels == 0 {
@@ -176,19 +249,18 @@ fn lcms_cmyk_to_rgb(samples: &[u8], profile_bytes: &[u8]) -> Option<Vec<u8>> {
     // distinct profile per thread. `Transform` is neither `Send` nor `Sync`
     // (it carries an LCMS pixel cache), which thread-local storage sidesteps.
     thread_local! {
-        static TRANSFORMS: RefCell<HashMap<Vec<u8>, Transform<u8, u8>>> =
-            RefCell::new(HashMap::new());
+        static TRANSFORMS: RefCell<FxHashMap<IccProfileKey, Transform<u8, u8>>> =
+            RefCell::new(FxHashMap::default());
     }
 
+    let key = IccProfileKey::from_bytes(profile_bytes);
     let mut rgb = vec![0u8; pixels * 3];
     let transform = TRANSFORMS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if !cache.contains_key(profile_bytes) {
-            let built = build_transform(profile_bytes)?;
-            cache.insert(profile_bytes.to_vec(), built);
-        }
-        // Safe to unwrap: the key was just inserted above on this thread.
-        let transform = cache.get_mut(profile_bytes).expect("profile just inserted");
+        let transform = match cache.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(build_transform(profile_bytes)?),
+        };
         transform.transform_pixels(&samples[..pixels * 4], &mut rgb);
         Some(())
     });
@@ -292,15 +364,15 @@ pub(super) fn decode_dct_cmyk_stream(
 #[cfg(feature = "cmyk-cms")]
 fn ycck_to_cmyk(samples: &mut [u8]) {
     for pixel in samples.as_chunks_mut::<4>().0 {
-        let (y, cb, cr) = (
-            f64::from(pixel[0]),
-            f64::from(pixel[1]),
-            f64::from(pixel[2]),
-        );
-        let red = y + 1.402 * (cr - 128.0);
-        let green = y - 0.344_136 * (cb - 128.0) - 0.714_136 * (cr - 128.0);
-        let blue = y + 1.772 * (cb - 128.0);
-        let clamp = |value: f64| value.clamp(0.0, 255.0).round() as u8;
+        let y = f64::from(pixel[0]);
+        let cb = f64::from(pixel[1]) - 128.0;
+        let cr = f64::from(pixel[2]) - 128.0;
+        let red = y + 1.402 * cr;
+        let green = y - 0.344_136 * cb - 0.714_136 * cr;
+        let blue = y + 1.772 * cb;
+        // Adding 0.5 before truncating on non-negative values in [0, 255]
+        // matches `.round() as u8` without per-channel libm calls.
+        let clamp = |value: f64| (value.clamp(0.0, 255.0) + 0.5) as u8;
         // The YCbCr inverse lands on inverted CMY; flip to 0 = no ink.
         pixel[0] = 255 - clamp(red);
         pixel[1] = 255 - clamp(green);

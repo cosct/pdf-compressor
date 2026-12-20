@@ -1,130 +1,199 @@
 # 测试指南
 
-面向测试贡献者与 QA：本仓库的测试体系、各层怎么跑、质量门禁的判定标准，以及模糊测试/变异测试/真实语料快照的使用方式。架构与工程约定见 [开发指南](DEVELOPMENT.md)；用户视角的功能说明见 [用户指南](USER-GUIDE.zh-CN.md)。
+1.0 桌面端只有 GPUI。旧 Tauri/Vue/TypeScript bindings 与参考预览已退役，不能再运行旧前端质量门或用旧截图证明新依赖已通过。
+架构与打包见 [开发指南](DEVELOPMENT.md)，当前发布门槛见 [1.0 计划](PLAN-1.0.md)。
 
----
+## 1. 测试层次与完整质量门
 
-## 测试金字塔总览
-
-| 层 | 命令 | 覆盖内容 | 规模 |
-| --- | --- | --- | --- |
-| 前端单元 | `pnpm test` | 队列/调度/取消（usePdfCompressor）、通知计时、设置面板、右键菜单键盘可达性、App 装配冒烟、en/zh-CN key 树一致性与错误码闭集镜像 | 67 项 |
-| 引擎单元 | `cargo test -p pdf-core --lib` | 设置夹紧与优先级、分析推荐公式、JPEG 头解析、worker 数量界（含 JPX/CMYK 内存估计）、resize 行为、目标大小搜索调度数学、CCITT 编解码 round-trip、CMYK 减色转换、细节分层 | 92+ 项 |
-| 引擎集成 | `cargo test -p pdf-core --lib`（`pdf/tests.rs`） | 真实 lopdf 构造的 PDF 端到端：往返保文本且缩减、去重、SMask、灰度、G3/G4 转码、CMYK（ICC/N=4、DeviceCMYK、CMYK 基 Indexed、部分区间 /Decode 拒绝、feature-off 拒绝彩色转换）、目标大小（文件 + 字节管道内存搜索）、加密拒绝/owner 解锁/密码解锁、大纲保留、96 用例变异语料不 panic、不写更大输出、多图目标搜索内存峰值护栏、字节管道（stdin/stdout：压缩胜出/直通/加密分类）、percent 预设按文档边自适应、双级默认 G4 语义（原样保留/解耦/退出/紧预算粘滞） | （含于上） |
-| 引擎集成（jpx） | `cargo test -p pdf-core --features jpx` | 上面全部 + JPX 码流（J2K 裸流/JP2 容器）转码 JPEG、双级 JPX 转 G4、字典不一致/混合链保持原样、目标大小搜索覆盖新编解码 | （feature 门控） |
-| CLI 单元 | `cargo test -p pdf-core --bin pdf-compressor-cli` | 参数解析（`parse_size`/`flag_value`/`split_quick_inputs`、cmyk 开/关旗标）、目录递归展开（大小写扩展名、排序、符号链接防环）、通知文案双语 | 19 项 |
-| CLI 进程级 e2e | `cargo test -p pdf-core --test cli_e2e` | 真进程钉契约（0.9.0）：stdout 纯 PDF / stderr JSON 摘要、成功与失败退出码、管道破裂（EPIPE）按 JSON 错误失败、stdin 限量读取超限报 `error.inputTooLarge`（2GiB 探针 `--ignored`）、quick 目录递归与去重、旗标互斥与缺值报错；`XDG_CONFIG_HOME` 隔离 quick profile，PATH 注入钉住 cargo 构建产物 | 12 项 |
-| 桌面壳单元 | `cargo test -p app --lib` | 任务注册表、输出路径白名单、预设配置原子读写 | 10 项 |
-| Bindings | `cargo test --workspace` | 由 Rust 签名再生成 `frontend/src/lib/bindings.ts`——**命令签名变更后必须运行并提交** | 1 项 |
-| 基准 | `cargo bench -p pdf-core` | 全管线各预设、编码器对比（jpeg-encoder vs image crate） | criterion |
-| 性能/内存基准 | `scripts/bench.sh`（`--check` 回归比较） | 真实 release CLI 的耗时与峰值 RSS（/proc VmHWM）：主语料冷/热 p50/p95、唯一页缩放（1–80 页）、目标大小、双文件并发、取消时延探针 | 方法与基线见 docs/BENCHMARK.md |
-| 模糊测试 | `cargo +nightly fuzz run pipeline` / `fuzz run jpx` | 任意字节跑 analyze+compress+目标大小搜索；jpx target 专打 OpenJPEG C 解码路径 | CI 每次 push 各 45s 冒烟 |
-| 变异测试 | `cargo mutants`（diff 定向：`scripts/mutants-diff.sh [基线]`，0.9.0） | 引擎测试对实现的杀伤力 | 本地按需（无 CI 作业） |
-
-## 一键全量
-
-```bash
-pnpm test                          # 前端
-cargo test --workspace            # Rust 全部 + bindings 再生成
-cargo clippy --workspace --all-targets -- -D warnings
-pnpm run check                     # 前端格式化 + lint + 类型检查
-```
-
-CI（`.github/workflows/ci.yml`）在每次 push/PR 执行以上全部，外加双 MSRV 检查（引擎 1.88 / 壳 1.93，用各自声明的工具链 `cargo check --locked`）与依赖审计（cargo audit + pnpm audit）。
-
----
-
-## 质量门禁（防“能压缩但变糊”）
-
-### 提交内的 PSNR 门禁
-
-`preset_quality_is_monotonic_and_above_floors` 用 1200×900 噪声夹具（PSNR 最坏情形：逐像素独立噪声在 JPEG 量化下失真最大）逐预设比对解码输出与源平面：
-
-| 预设 | 下限 | 实测（校准值） |
+| 层 | 命令 | 验证内容 |
 | --- | --- | --- |
-| conservative | ≥ 25.5 dB | ≈ 27.4 dB |
-| balanced | ≥ 23.0 dB | ≈ 24.7 dB |
-| maximum | ≥ 20.5 dB | ≈ 22.5 dB |
+| 版本与仓库脚本 | `node --test scripts/sync-version.test.mjs` | 单源版本、GUI/工具/lock/Android 漂移、只读检查、写前完整预检 |
+| 下载构建工具 | `python3 -I scripts/test_native_tools.py` | 固定 SHA、HTTPS、私有目录、拒绝覆盖/链接/路径逃逸/重复归档项；不执行假工具 |
+| 引擎与 CLI | `cargo test --locked -p pdf-core` | 原子写入、取消、解码/编码、目标搜索、质量/保真、真实 CLI 进程契约 |
+| FFI | `cargo test --locked -p pdf-core-ffi` | DTO、错误映射、输入预检、进度/取消、预设与 Kotlin 译文闭集 |
+| GPUI 功能 | `cargo test --locked -p pdf-compressor-gui` | 队列、设置、quick、通知/密码/菜单、真实输入分发、原生启动与持久化 |
+| 原生发布工具 | `cargo test --locked -p xtask` | 构建记录、布局、目标映射、归档、覆盖安全、签名和缺资产失败 |
+| 真实渲染 | 显式 ignored smoke/capture | 真实平台字体、glyph bitmap、native renderer、生产 AppView PNG |
+| 平台发行 | xtask + 原生 OS 工具/隔离机器 | 真安装包载荷、安装/卸载、原位升级、GUI/CLI/右键、OS 签名 |
+| Android | Gradle + bindings/APK 检查 | 既有原生 Kotlin 路线；实机门槛独立 |
 
-并要求三档单调（conservative ≥ balanced ≥ maximum）。阈值钉在实测下约 2dB——掉过线即说明某次改动让“同一个质量号”变得明显更差。
-
-### 真实语料快照（opt-in）
-
-合成夹具无法代表真实文档。把一批真实 PDF 放进一个目录，然后：
+GUI 使用 Rust **1.100+**。GPUI 0.3.0 的宏使用 `str::trim_prefix`，在 1.100.0 才稳定；旧默认 1.99 不能替代此编译器。
+本轮使用工作区隔离的 1.100.1，不更改系统默认工具链，不使用 nightly/RUSTC_BOOTSTRAP 绕过稳定性。
 
 ```bash
-PDF_COMPRESSOR_QUALITY_CORPUS=/path/to/corpus cargo test -p pdf-core --lib real_corpus
+node scripts/sync-version.mjs --check
+bash scripts/quality-gate.sh
+
+# 根 default-members 是 GUI；完整检查必须显式 --workspace
+cargo test --locked --workspace
+cargo test --locked --workspace --features jpx,cmyk-cms
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --features jpx,cmyk-cms -- -D warnings
+cargo fmt --all -- --check
+git diff --check
 ```
 
-- **首跑**：逐文件 × 三预设压缩，记录体积比（输出/输入）与平均图片 PSNR，写 `<目录>/quality-baseline.json`
-- **后续跑**：对基线回归告警——某预设体积比增长 >5%（压得不如以前狠）或平均 PSNR 下降 >1dB（画质回归）即测试失败
-- 未设环境变量时该测试 no-op，CI 保持离线确定性
+质量门不再包含已移除的 `pdf-core/specta` 特性和旧桌面绑定生成链。
+`pdftoppm` 是完整保真质量门的前置条件。三平台构建、四 crate 独立 MSRV（`pdf-core` 1.88、`xtask` 1.88、`pdf-core-ffi` 1.93、`pdf-compressor-gui` 1.100）、fuzz、audit 和真实视觉分别记录，不把其中一层替代另一层。
 
-建议语料构成：文本型（论文/合同）、混合型（带照片的报告）、扫描件（灰度/G3/G4 传真）、含 ICC 的印刷稿、加密件各若干。语料不入库。
+## 2. 原生功能与安全回归
 
----
+### 保留的功能
 
-## 模糊测试
+- 队列与分析/压缩调度、取消 ACK 和任务结束分离、选中文件/全队列指标。
+- 逐文件参数、预设身份、目标大小与单位、滑块/数值真实 Enter/Blur、锁定保护。
+- quick profile 独立 draft、原子写入、损坏配置保护、空覆盖重置、保存后 CLI 同语义。
+- 中/英与 System 偏好、结构化 notices、已有通知随语言刷新、未知码 fallback。
+- 全局 toast、密码尝试 tuple、两项结果菜单、输出白名单及原生 picker/drop。
+- 更新单次手动检查、20 秒/1 MiB/5 次安全重定向、ring/平台证书、会话缓存和固定 releases 页。
+
+### 1.0 原生入口新增检查
+
+- `--version`/`--help` 在 display/font/renderer 前退出；版本带 GPUI 标识。
+- 空参数唤起、相对路径按发送端 cwd 绝对化、单实例 acquisition 竞态、有限消息/队列/等待与关联 ACK。
+- Unix 私有 endpoint/peer owner、Windows SID/DACL 与独占 pipe；写入 socket 不等于已入队。
+- macOS file URL/reopen/取消最小化；末窗口退出，不留下只持失效弱视图的进程。
+- restore 完成前外部输入缓冲、退出 flush、串行保存与未来/损坏状态禁止默认覆盖。
+- `System` 主题变化只改变有效外观，不把 System 偏好改写成固定主题。
+
+测试使用临时 state/preset/quick 路径；None/Some 的测试状态路径均不读写真实用户配置。
+共享预设与 quick 路径继承已有 core 迁移。旧 WebView localStorage 队列没有自动迁移桥；不能把 GPUI 自身旧数组兼容说成跨壳迁移完成。
+
+## 3. 真实字体与生产视图截图
+
+必须区分：
+
+1. `TestAppContext`：真实鼠标/键盘分发与状态/几何，但使用测试字体，**不证明像素**。
+2. `HeadlessAppContext::with_platform`：真实 text system、完整 AllAssets、native renderer 与 PNG；缺字体或 renderer 是失败，不成功跳过。
+3. 视觉基准对照：保留的原截图/历史参考 PNG，按同 CSS 画幅及共同 sRGB 比较。原 Vue 运行预览已经删除，不能再声称本轮有实时 Vue 走查。
+
+新版 `open_window` 返回 Task；测试在释放 `cx.update` 借用后，用**前台**执行器 `block_test` 推进同 session 任务。
+测试窗口正常 activate 后才验证 Focus/Blur，控制键发 KeyDown/KeyUp，不用模拟 IME 换行冒充 Enter。
+
+```bash
+# 每次选择全新的目录，不覆盖任何原有证据
+PDF_COMPRESSOR_SMOKE_DIR="$PWD/target/gui-headless/gpui-1.0-smoke" \
+  env -u DISPLAY -u WAYLAND_DISPLAY cargo test --locked -p pdf-compressor-gui \
+  test_support::tests::native_headless_screenshot_smoke \
+  -- --exact --ignored --nocapture --test-threads=1
+
+PDF_COMPRESSOR_VISUAL_OUT="$PWD/target/gui-headless/gpui-1.0" \
+  cargo test --locked -p pdf-compressor-gui --features jpx,cmyk-cms \
+  app::view::visual::capture_ -- --ignored --nocapture --test-threads=1
+
+# 过滤只作用于页面/状态矩阵；用 exact 选择对应组，零匹配失败
+PDF_COMPRESSOR_VISUAL_OUT="$PWD/target/gui-headless/gpui-1.0-target" \
+PDF_COMPRESSOR_VISUAL_SCENES=target,invalid-settings,unit-menu \
+PDF_COMPRESSOR_VISUAL_SIZE=1200x800 \
+PDF_COMPRESSOR_VISUAL_THEME=dark PDF_COMPRESSOR_VISUAL_LOCALE=zh-CN \
+  cargo test --locked -p pdf-compressor-gui --features jpx,cmyk-cms \
+  app::view::visual::capture_seeded_states \
+  -- --exact --ignored --nocapture --test-threads=1
+
+python3 -I scripts/compare-gpui-visual.py \
+  --reference /absolute/reference.png --native /absolute/native-dpr2.png \
+  --native-dpr 2 --output-dir "$PWD/target/gui-headless/comparison-new"
+```
+
+常规矩阵 48 张基础页面 + 240 张状态，`interaction-details/` 另 10 张；默认编解码能力的设置页单独导出。
+本轮新版本已实际验证 **298 张**常用编解码截图和 **8 张**默认构建设置页（1200×800，中/英、暗/浅、native/能力禁用 fixture），共 **306 张 PNG/JSON**。
+输出分别为 `target/gui-headless/gpui-1.0/` 和 `gpui-1.0-default/`；每张的新版本标记、PNG 尺寸、真实字形栅格与非空控件 bounds 已逐文件检查。 每张 PNG 的 sidecar 记录实际 DPR、字体解析/字形栅格、控件 bounds、fixture 和真实输入动作。
+保存中冻结状态明确标记，不声称截图过程中又执行了引擎/写盘；真实存储另用功能测试。
+
+参考图可能带 ICC/gamma，先用 Pillow/LCMS 转成共同 sRGB，再裁剪/叠图/差异图。不生成整图“完成分数”。
+原 1440×900 目标主卡是左 `(20,57,964,823)`、右 `(1000,57,420,823)`；几何符合不等于全部视觉等价。
+动态 backdrop-filter、抗锯齿/基线、UA bevel/tooltip 和累计亚像素仍须逐区记录；原生更新正文改为手动升级是有意能力说明，不迎合旧错误安装文案。
+
+### 历史证据，不复用为新版通过
+
+升级前 GPUI-pre 0.3.12 / kit-component 0.10 在 2026-12-18 验证两组各 174 项、302 张真实 PNG；旧 Vue 81 项与隔离参考 92 项也曾通过。
+旧目录 `target/gui-headless/fidelity-final/`、`fidelity-default/` 及参考图保留，但**不证明 GPUI 0.3.0 / kit 1.0.0**。
+旧锁定提示约 107px 对 109.6px、队列起点约差 2.2px，属于历史局部差异，升级后须重新测量。
+
+## 4. 独立打包与签名
+
+```bash
+cargo run --locked -p xtask -- paths --target x86_64-unknown-linux-gnu
+cargo run --locked -p xtask -- package --target x86_64-unknown-linux-gnu --format all
+cargo run --locked -p xtask -- verify --target x86_64-unknown-linux-gnu --format all
+
+# 官方 SDK 签名测试只生成临时测试 key，不读取生产 secret
+MINISIGN=/absolute/pinned/minisign cargo test --locked -p xtask \
+  official_minisign_signs_test_bytes_and_independent_verifier_rejects_tampering \
+  -- --ignored --nocapture
+```
+
+- 本地工具从 Cargo metadata 取实际 target；CI 显式设置 CARGO_TARGET_DIR。GUI/CLI 均有新构建记录，不回退旧 `target/release/app`。
+- 载荷检查实际 ELF/PE/Mach-O、CLI 位置、法律文本、desktop/右键资源；真安装包必须经各平台工具生成，不用 touch 文件或只检查名字。
+- Windows 安装主文件是由 GPUI 二进制改安装名的 `app.exe`，不是保留 Tauri；CLI 保持 binaries 路径。NSIS 需实测旧参数和唯一卸载记录，不能按泛用 app.exe 杀进程。
+- macOS GUI/CLI 均须双架构，归档只有一个 `.app` 根；旧客户端消费 `.app.tar.gz`，不能给 dmg 替代。
+- 缺原生工具/旧安装基线/签名凭据是明确未验收，不以 Linux 静态检查代替 Windows/macOS。
+- 四类 updater 载荷保持完整 Minisign 文本 outer-base64；生产公钥继承，错误 key、篡改、缺资产/签名都必须失败。Arch 不生成冒充 pacman OpenPGP 的 `.pkg.tar.zst.sig`。
+- Native GPUI 仅检查元数据、打开固定发布页，signature 非空不是验签或安装能力。
+- 官方构建工具固定版本/SHA，下载进私有隔离目录；不修改系统工具。Minisign 0.12 用于旧协议兼容，不默认切新签名格式。
+- 单一收尾任务在所有资产完成后生成 manifest/签名/checksums；显式上传须 tag/source 一致且 Release 是 draft。此任务不会自动公开发布或提前更新 AUR。
+
+## 5. 当前实施验证记录（2026-12-20）
+
+- **仓库脚本与集成**：版本脚本 **11 项**（含独立 fuzz 锁与规范 `vVERSION` tag）、下载工具安全 **13 项**（含 `x86_64`/ELF 架构检查、每跳重定向与父级 symlink）、Nautilus/Nemo 安装及未设置环境变量回归全部通过。
+- **独立发布工具 `xtask`**：**43 项通过、2 项 SDK opt-in**；官方 `minisign 0.12` 与 `7-Zip` 真实 SDK 测试分别 **1 项通过**（使用临时测试密钥，不读取生产私钥）。
+- **完整双配置回归（Rust 1.100.1）**：
+  - 默认 workspace：**543 项通过**，0 失败（GPUI **231** + 4 opt-in、`pdf-core` **218+19+13**、`pdf-core-ffi` **19**、`xtask` **43** + 2 opt-in）；
+  - `jpx,cmyk-cms` workspace：**571 项通过**，0 失败（GPUI **231** + 4 opt-in、`pdf-core` **246+19+13**、`pdf-core-ffi` **19**、`xtask` **43** + 2 opt-in）；
+  - 两轮完整 workspace 严格 `clippy --all-targets -- -D warnings`、独立 `pdf-core-ffi`、全部 6 份 workflow YAML 校验、`cargo fmt --check` 与 `git diff --check` 全部通过。
+  - MSRV 实测：`pdf-core` 与 `xtask` 在 Rust **1.88** 通过，`pdf-core-ffi` 在 Rust **1.93** 通过，`pdf-compressor-gui` 声明 **1.100**（实测 1.100.1）。
+- **真实字体/GPU 渲染**：复核与性能优化后重新通过 `native_headless_screenshot_smoke`（`target/gui-headless/gpui-1.0-perf-smoke/native-smoke.png`，960×480、DPR 2、Arial，含拉丁/CJK 字形栅格、SVG 与色块验证）；生产矩阵 306 张 PNG/JSON（298 常用 + 8 默认）及两页 sRGB 对比位于 `target/gui-headless/gpui-1.0*`。
+- **性能基准实测**：同机同语料运行 `scripts/bench/run.py --check` 退出码 **0（零回归）**，详见 [BENCHMARK.md](BENCHMARK.md)（`target-size 2MB` 耗时 -41.8%、峰值 RSS -34.8%，常规夹具全线 -13%～-34% 且输出逐字节一致）。
+- **本机 Linux 产物与边界**：`xtask package --target x86_64-unknown-linux-gnu --format appimage --force` 与 `scripts/build-arch-bundle.sh` 均已用最新优化后代码重建验证：AppImage（21.9 MB）仅带用户态依赖（不打入宿主 `libEGL`/`libvulkan`/`libwayland-client`），通过 7-Zip/SquashFS/ELF/AppRun 及 `--version`/`--cli --help` 验证；Arch zst（19.7 MB）含 `provides`/`conflicts`、32/128/256 三档图标与 19 项必需路径。两者均为 **unsigned**，本机 ELF GLIBC 下限 **2.44**，不代表 Ubuntu 22.04 通用兼容；Windows/macOS/deb 实机、旧版原位升级、OS 签名、Android 真机与观察期仍为独立发布门槛（见 [PLAN-1.0.md](PLAN-1.0.md)）。
+
+## 6. 引擎保真、基准与对抗性输入
+
+### PSNR
+
+`preset_quality_is_monotonic_and_above_floors` 用 1200×900 噪声 fixture 校验预设下限与单调性：
+
+| 预设 | 下限 | 历史校准值 |
+| --- | --- | --- |
+| conservative | ≥25.5 dB | ≈27.4 dB |
+| balanced | ≥23.0 dB | ≈24.7 dB |
+| maximum | ≥20.5 dB | ≈22.5 dB |
+
+真实语料 opt-in：`PDF_COMPRESSOR_QUALITY_CORPUS=/path/to/corpus cargo test --locked -p pdf-core --lib real_corpus`。
+首次记录质量/体积 baseline，后续体积比增长 >5% 或 PSNR 下降 >1dB 失败；没设语料不是完成真实语料验收。
+性能/RSS/取消时延方法与基线见 [BENCHMARK.md](BENCHMARK.md)，`scripts/bench.sh --check` 按 10% 相对回归触发复核。
+缓存预算不等于进程 RSS 上限，也不承诺取消 ACK 时任务已终止。
+
+### Fuzz 与变异
 
 ```bash
 cd crates/pdf-core
-cargo +nightly fuzz run pipeline -- -max_total_time=45      # CI 同款冒烟
-cargo +nightly fuzz run pipeline -- -max_total_time=600     # 本地长跑
-cargo +nightly fuzz run jpx -- -max_total_time=600          # JPX C 解码路径长跑
+cargo +nightly fuzz run pipeline -- -max_total_time=45 -rss_limit_mb=2560
+cargo +nightly fuzz run jpx -- -max_total_time=45 -rss_limit_mb=2560
+cargo +nightly fuzz run bytes -- -max_total_time=45 -rss_limit_mb=2560
+cargo mutants
 ```
 
-`pipeline` 目标把任意输入字节写盘后依次跑 analyze → compress（含字体子集化——内嵌字体程序解析器与图片编解码同属对抗性输入面）→ target-size 搜索。不变量：**任何输入都不 panic、不挂起**；损坏图片/字体只产生 skip。
+fuzz 单独 workspace/lock；JPX target 必须进入真实 C 解码，不用无效随机 PDF 表面跑过。
+崩溃应还原最小用例并加回归。变异按需/diff 运行，不把长期未运行工具写为通过。
 
-`jpx` 目标（feature `jpx` 已在 fuzz crate 强制启用）把任意字节包成最小合法 PDF 的 JPXDecode 流、并填充到小流跳过阈值之上，保证每次迭代都进入 vendored OpenJPEG 的 C 解码——这是 unsafe 面的专职硬化（通用 pipeline 目标无法从随机字节演化出带 JPX 流的合法 PDF）。本地 3 分钟 ≈ 35k 次迭代无崩溃为基线。崩溃现场在 `fuzz/artifacts/`，用 `cargo +nightly fuzz fmt` 还原最小用例后加进 `pdf/tests.rs` 的变异语料测试。
+### Fixture 与新测试
 
-## 变异测试
+- 共享 `pdf-core/src/testutil.rs`，不重复确定性生成器。
+- `pdf-core/assets/preset-defaults.json` 是原旧前端 JSON 的逐字节迁移，保留原断言。
+- CCITT 的参数必须与编码器对应；JPX、JBIG2、CFF、ICC 有既有再生脚本和保真钉子。
+- 加密测试密码只在会话/临时文件，不能进持久化或日志。
+- 每个改写类测试至少断言合法 PDF、文本保留及失败/取消边界。
+- 新用户文案同时进入两份 GPUI YAML，保持 key/插值闭集，不能从英文反推结构字段。
 
-本地按需工具（无 CI 作业——hosted runner 上全量套件需 5h+，超过 GitHub 6h 作业硬上限，2026-09-08 实测每变异体约 110s）。推荐按改动范围收窄：
+## 7. Android 与最终发布
 
 ```bash
-git diff $(git merge-base origin/main HEAD) > wip.diff
-cargo mutants -p pdf-core --in-diff wip.diff    # 只变异本次改动的代码
-cd crates/pdf-core && cargo mutants            # 本地全量（数小时）
+cargo test --locked -p pdf-core-ffi
+scripts/gen-android-bindings.sh --check
+cd android && ./gradlew testDebugUnitTest assembleDebug lintDebug --no-daemon
 ```
 
-报告在 `mutants.out/`。存活变异（survived mutant）= 测试盲区，修复优先级：纯函数（设置夹紧、搜索调度、编解码）> 编排逻辑 > 交互层。
-
----
-
-## 写新测试的约定
-
-- **夹具**：用 `crates/pdf-core/src/testutil.rs` 的确定性生成器（`fixture_rgb_image`/`gradient_rgb_image`/`bilevel_scan_image`/`encode_jpeg`/`encode_ccitt_g4`/`encode_ccitt_g3_1d`/`luma_psnr_db`），不要在测试里内联复制生成逻辑
-- **CCITT 形状**：G3/G4 输入夹具的 `DecodeParms` 必须与编码器旗标一致（`encode_ccitt_g3_1d(image, byte_align, with_eol)` 对应字典里的 `EncodedByteAlign`/`EndOfLine`），形状门禁在 `stream_filter_info` 收口
-- **JPX 夹具**：committed 码流在 `crates/pdf-core/assets/jpx-*.j2k/.jp2`（lossless，经 `scripts/make-jpx-fixtures.sh` 用 opj_compress 再生），参考平面是 testutil 的 `jpx_rgb_reference`/`jpx_gray_reference`/`jpx_bilevel_reference`——改图案必须两边同步并重新生成资产。JPX 相关测试一律 `#[cfg(feature = "jpx")]` 门控
-- **JBIG2 夹具**：`assets/jbig2-scan.bin`（conformance 语料真实 A4 扫描页的 embedded 形态，`scripts/make-jbig2-fixture.sh` 再生并打印页尺寸）——换样本必须同步 `jbig2_scan_dimensions()`；无许可可用的编码器派生独立像素真值，保真锚点是 poppler 渲染对比门禁（pdftoppm 缺失时跳过）；JBIG2 无 feature 门控，测试不加 cfg
-- **CFF 字体夹具**：`assets/test-font-cid.cff/.otf`（Source Han Serif CN 的 CID 键控子集，非恒等 charset，`scripts/make-cff-fixture.sh` 再生）——改字形集必须连同 `TEST_CFF_CID_*` 常量一起更新；CFF 子集化测试有 pdftoppm 渲染比对（poppler 缺失时自动跳过）
-- **加密夹具**：`encrypt_fixture(path, owner, user)` 用 lopdf 标准 handler（V1/RC4）；空 user 密码 = owner-only 件
-- **集成测试模式**：`build_pdf_bytes*` 构造 → 写临时目录 → 跑引擎 → `Document::load` 重载断言。断言“输出仍是合法 PDF + 文本保留”是每个改写类测试的底线
-- **前端**：新增 locale key 必须同时进 `en.ts` 与 `zh-CN.ts`（`locales.spec.ts` 强制 key 树一致）；改命令签名后跑 `cargo test --workspace` 再生成 bindings 并提交
-- **目标大小搜索**：涉及搜索调度的改动跑 `target_size_search_produces_reproducible_output`（确定性）与调度数学的单元测试
-
-## 发布前检查单
-
-1. `pnpm run sync-version` 版本三处对齐（README 已不再携带版本号；**CHANGELOG 新版本段落必须就位**——打 tag 后 release workflow 会用该段落自动生成 release notes，缺失则 `release-notes` job 直接失败，杜绝空 body 发版）
-2. 上面“一键全量”全绿
-3. 真实语料快照跑一轮（若有语料）
-4. AUR PKGBUILD 的 pkgver/sha256 由 _aur-publish workflow_ 自动渲染并断言（0.11.0 起含 verifysource 与占位值拦截）
-
-发版前可本地预览生成的 notes：`./scripts/release-notes.sh v<版本>`（打印到 stdout，与 job 产出一致）。
-
-### 夹具再生溯源（0.11.0 复核）
-
-- `crates/pdf-core/assets/` 下全部夹具均有确定性再生脚本
-  （make-cff/jbig2/jpx-fixture(s).sh、make-cmyk-app14-fixture.sh），重跑
-  产出字节恒定——唯一例外是 `jpx-indexed.jp2`：原始字节来源无记录，
-  2026-09-20 起以确定性 LCG 噪声配方再生并替换资产（同形状单分量码流；
-  消费它的测试只断言结构不依赖字节），此后同样字节可复现。
-
-
-## 1.0 新增可靠性回归
-
-- 原子文件：提交前取消、替换失败保留旧目标、同前缀文件保留。
-- 线程池：有界返回、消费者失败和取消释放阻塞线程；搜索逐图缓存淘汰与重新编码一致。
-- 桌面：cancel ACK 与任务结束分离、取消停止后续分析、大小写路径与坏字段恢复、串行预设保存。
-- Android：`cd android && ./gradlew testDebugUnitTest assembleDebug lintDebug`。覆盖密码分析重试、协程取消、旧任务隔离、限量流读取、SAF 输出失败清理和工作依赖链；APK 用 `python3 scripts/check-android-apk.py android/app/build/outputs/apk/debug/app-debug.apk` 校验双 ABI。
-- 构建测试不能替代 API 34+ 服务启动、低内存 arm64 真机、后台恢复与升级验签；状态见 PLAN-1.0.md。
+APK 用 `scripts/check-android-apk.py` 检查双 ABI 与权限；Release CI 的 APK 未签名，正式签名独立。
+安装、SAF/权限撤销、后台恢复和低内存需 API34+/arm64 真机；历史 API33/x86 模拟器通过不替代这些。
+发布前还须：版本/CHANGELOG、完整新依赖质量门、真实渲染、最终载荷、原位升级验签、观察期，以及实际公开后 AUR URL/SHA。
+不自动重打现有 v1.0.0、推送、覆盖草稿或公开发布；源码与 tag 不一致时收尾必须失败。

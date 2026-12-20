@@ -1,70 +1,77 @@
 //! Native GPUI desktop shell over the shared pdf-core engine.
 
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+rust_i18n::i18n!("locales", fallback = "en");
+
 pub mod app;
 mod platform;
+mod runtime;
 #[cfg(test)]
-mod spike;
+mod test_support;
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    // Informational flags are intentionally independent of display, fonts,
+    // IPC, configuration and GPUI platform construction.
+    let paths = match platform::startup_action(std::env::args_os()) {
+        Ok(platform::StartupAction::Version) => {
+            print!("{}", platform::VERSION_TEXT);
+            return std::process::ExitCode::SUCCESS;
+        }
+        Ok(platform::StartupAction::Help) => {
+            print!("{}", platform::HELP_TEXT);
+            return std::process::ExitCode::SUCCESS;
+        }
+        Ok(platform::StartupAction::Open(paths)) => paths,
+        Err(error) => {
+            eprintln!("{error}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let paths = if paths.iter().any(|path| !path.is_absolute()) {
+        let cwd = match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                eprintln!("cannot resolve the invoking working directory: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        platform::absolute_pdf_paths(paths, &cwd)
+    } else {
+        paths
+    };
+    let (handoff_tx, handoff_rx) = async_channel::bounded(runtime::instance::MAX_PENDING_HANDOFFS);
+    let callback_tx = handoff_tx.clone();
+    let _instance = match runtime::instance::SingleInstance::start(&paths, move |paths| {
+        runtime::admit_paths(&callback_tx, paths)
+    }) {
+        Ok(runtime::instance::StartOutcome::Forwarded) => return std::process::ExitCode::SUCCESS,
+        Ok(runtime::instance::StartOutcome::Primary(instance)) => instance,
+        Err(error) => {
+            eprintln!("cannot acquire or contact the existing instance: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    // A headless second invocation can still hand off to a desktop process.
+    // Only the exclusive first instance needs a display and native fonts.
     if let Err(error) = platform::check_display_server() {
         eprintln!("{error}");
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
     if !platform::cjk_fonts_available() {
         eprintln!("warning: no CJK font was detected; Chinese text may render incorrectly");
     }
-
-    let pdf_paths = platform::argv_pdf_paths_from_os();
-    let (handoff_tx, handoff_rx) = async_channel::unbounded::<Vec<std::path::PathBuf>>();
-    let callback_tx = handoff_tx.clone();
-    match platform::SingleInstance::forward(&pdf_paths) {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(error) => eprintln!("single-instance forwarding unavailable: {error}"),
+    if !paths.is_empty()
+        && let Err(error) = runtime::admit_paths(&handoff_tx, paths)
+    {
+        eprintln!("cannot queue startup PDF paths: {error:?}");
+        return std::process::ExitCode::FAILURE;
     }
-    let _instance = match platform::SingleInstance::acquire(move |paths| {
-        let _ = callback_tx.send_blocking(paths);
-    }) {
-        Ok(instance) => Some(instance),
+    match runtime::run(handoff_tx, handoff_rx) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("single-instance lock unavailable: {error}");
-            None
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
         }
-    };
-
-    // `application()` registers no asset source on its own; without the bundled
-    // icon set every `Icon` paints nothing, which leaves the title bar's
-    // minimize/maximize/close buttons clickable but invisible.
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
-    app.run(move |cx| {
-        gpui_kit::init(cx);
-        let opened = gpui_kit::open_window(
-            app::view::main_window_options(cx),
-            cx,
-            app::view::AppView::build,
-        );
-        let Ok((_, view)) = opened else {
-            if let Err(error) = opened {
-                eprintln!("failed to open the main window: {error:#}");
-            }
-            cx.quit();
-            return;
-        };
-
-        let weak = view.downgrade();
-        cx.spawn(async move |cx| {
-            while let Ok(paths) = handoff_rx.recv().await {
-                let _ = weak.update(cx, |view, cx| view.receive_external_paths(paths, cx));
-            }
-        })
-        .detach();
-
-        // Cold-start file associations are delivered through the same path as
-        // later second instances, so readiness and queue filtering stay in one
-        // place.
-        if !pdf_paths.is_empty() {
-            let _ = handoff_tx.send_blocking(pdf_paths);
-        }
-        cx.activate(true);
-    });
+    }
 }

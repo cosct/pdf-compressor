@@ -6,5 +6,5 @@
 #   cargo mutants -p pdf-core --in-diff wip.diff
 # Paths are matched in workspace-relative form (crates/pdf-core/...).
 exclude_globs = ["crates/pdf-core/src/bin/**"]
-# Skip git-ignored build trees (src-tauri/target alone is tens of GB locally).
+# Skip git-ignored build trees (workspace target/ can be tens of GB locally).
 gitignore = true

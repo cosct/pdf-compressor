@@ -75,16 +75,25 @@ fn resolve_page_resources(document: &Document, page_id: ObjectId) -> Option<Page
 }
 
 /// Names referenced by `Tf` / `Do` operators within one resource context.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct UsedNames {
     fonts: HashSet<Vec<u8>>,
     xobjects: HashSet<Vec<u8>>,
 }
 
-/// Remove `/Font` and `/XObject` entries never referenced by their content
-/// trees. Returns how many entries were removed. Pages (and forms) that fail
-/// any safety probe are left untouched.
-pub(crate) fn remove_unused_resources(document: &mut Document) -> usize {
+/// Document-level memoization entry for one Form XObject: `None` means the
+/// form (or a nested form it calls) failed a safety check or could not be
+/// decoded; `Some(usage)` holds the union of all resource usages for the form
+/// and every nested form it reaches.
+type FormMemoCache = HashMap<ObjectId, Option<HashMap<ResourcesOwner, UsedNames>>>;
+
+/// Remove unused `/Font` and `/XObject` entries and optionally return the
+/// decoded page content streams so a following font-subsetting pass can reuse
+/// them without decompressing and parsing every page a second time.
+pub(crate) fn remove_unused_resources_with_content_cache(
+    document: &mut Document,
+    capture_page_contents: bool,
+) -> (usize, HashMap<ObjectId, Content>) {
     let pages = document.get_pages();
 
     // owner → union of used names across every page mapping to that owner.
@@ -93,6 +102,14 @@ pub(crate) fn remove_unused_resources(document: &mut Document) -> usize {
     let mut cleanable: Vec<ResourcesOwner> = Vec::new();
     // Pages that passed every probe and completed their content walk.
     let mut processed_pages: HashSet<ObjectId> = HashSet::new();
+    // Document-level Form XObject memoization: shared headers/watermarks decode
+    // and walk at most once across the entire document.
+    let mut form_cache: FormMemoCache = HashMap::new();
+    let mut captured_contents: HashMap<ObjectId, Content> = if capture_page_contents {
+        HashMap::with_capacity(pages.len())
+    } else {
+        HashMap::new()
+    };
 
     // Pages sharing one resources owner stand or fall together: a sibling
     // whose usage cannot be proven (failed safety probe, undecodable
@@ -151,8 +168,9 @@ pub(crate) fn remove_unused_resources(document: &mut Document) -> usize {
 
         // A page can only be cleaned when its whole content tree resolves.
         let mut page_usage = UsedNames::default();
-        let mut visited_forms: HashSet<ObjectId> = HashSet::new();
+        let mut active_forms: HashSet<ObjectId> = HashSet::new();
         let mut form_usage: HashMap<ResourcesOwner, UsedNames> = HashMap::new();
+        let mut hit_cycle = false;
         let Some(content) = super::decoded_page_content_with_limit(
             document,
             page_id,
@@ -163,14 +181,22 @@ pub(crate) fn remove_unused_resources(document: &mut Document) -> usize {
             continue;
         };
 
-        if !collect_used_names(
+        let walked = collect_used_names(
             document,
             &content,
             resources_dict,
             &mut page_usage,
-            &mut visited_forms,
-            &mut form_usage,
-        ) {
+            &mut WalkState {
+                active_forms: &mut active_forms,
+                form_usage: &mut form_usage,
+                form_cache: &mut form_cache,
+                hit_cycle: &mut hit_cycle,
+            },
+        );
+        if capture_page_contents {
+            captured_contents.insert(page_id, content);
+        }
+        if !walked {
             blocked_owners.insert(owner);
             block_page_form_resources(document, resources_dict, &mut blocked_owners);
             continue;
@@ -221,14 +247,10 @@ pub(crate) fn remove_unused_resources(document: &mut Document) -> usize {
         let Some(usage) = usage_by_owner.get(&owner) else {
             continue;
         };
-        let usage = UsedNames {
-            fonts: usage.fonts.clone(),
-            xobjects: usage.xobjects.clone(),
-        };
-        removed_entries += clean_owner_resources(document, owner, &usage);
+        removed_entries += clean_owner_resources(document, owner, usage);
     }
 
-    removed_entries
+    (removed_entries, captured_contents)
 }
 
 fn merge_usage(
@@ -391,19 +413,27 @@ fn dereference_dictionary<'a>(
     }
 }
 
+struct WalkState<'a> {
+    active_forms: &'a mut HashSet<ObjectId>,
+    form_usage: &'a mut HashMap<ResourcesOwner, UsedNames>,
+    form_cache: &'a mut FormMemoCache,
+    hit_cycle: &'a mut bool,
+}
+
 /// Walk one decoded content stream, recording the names it uses against
 /// `usage`. `Do` recursion into form XObjects records against the form's
 /// actual resource-dictionary owner — the shared object when the form's
 /// `/Resources` is a reference (so sibling forms union there), the form
-/// itself when the dict is inline. Returns false when anything is off —
-/// the caller then keeps this tree untouched.
+/// itself when the dict is inline. Form results are memoized document-wide
+/// in `state.form_cache` so shared headers/watermarks decode only once.
+/// Returns false when anything is off — the caller then keeps this tree
+/// untouched.
 fn collect_used_names(
     document: &Document,
     content: &Content,
     resources_dict: &Dictionary,
     usage: &mut UsedNames,
-    visited_forms: &mut HashSet<ObjectId>,
-    form_usage: &mut HashMap<ResourcesOwner, UsedNames>,
+    state: &mut WalkState<'_>,
 ) -> bool {
     let font_dict = resources_dict
         .get(b"Font")
@@ -467,9 +497,21 @@ fn collect_used_names(
                 let Object::Reference(form_id) = xobject_entry else {
                     continue;
                 };
-                if !visited_forms.insert(*form_id) {
+                if state.active_forms.contains(form_id) {
+                    *state.hit_cycle = true;
                     continue;
-                };
+                }
+                if let Some(cached) = state.form_cache.get(form_id) {
+                    match cached {
+                        Some(subtree) => {
+                            for (owner, used) in subtree {
+                                merge_usage(state.form_usage, *owner, used);
+                            }
+                            continue;
+                        }
+                        None => return false,
+                    }
+                }
                 let Some(Object::Stream(form)) = document.objects.get(form_id) else {
                     return false;
                 };
@@ -485,21 +527,35 @@ fn collect_used_names(
                     .ok()
                     .and_then(|entry| dereference_dictionary(document, entry))
                 else {
+                    state.form_cache.insert(*form_id, None);
                     return false;
                 };
-                let form_content = match decode_form_content(document, *form_id) {
-                    Some(decoded) => decoded,
-                    None => return false,
+                let Some(form_content) = decode_form_content(document, *form_id) else {
+                    state.form_cache.insert(*form_id, None);
+                    return false;
                 };
                 let mut nested = UsedNames::default();
-                if !collect_used_names(
+                let mut subtree_usage: HashMap<ResourcesOwner, UsedNames> = HashMap::new();
+                let mut subtree_hit_cycle = false;
+                state.active_forms.insert(*form_id);
+                let ok = collect_used_names(
                     document,
                     &form_content,
                     form_resources,
                     &mut nested,
-                    visited_forms,
-                    form_usage,
-                ) {
+                    &mut WalkState {
+                        active_forms: state.active_forms,
+                        form_usage: &mut subtree_usage,
+                        form_cache: state.form_cache,
+                        hit_cycle: &mut subtree_hit_cycle,
+                    },
+                );
+                state.active_forms.remove(form_id);
+                *state.hit_cycle |= subtree_hit_cycle;
+                if !ok {
+                    if !subtree_hit_cycle {
+                        state.form_cache.insert(*form_id, None);
+                    }
                     return false;
                 }
                 // Attribution key: the dictionary this form's names resolve
@@ -511,9 +567,13 @@ fn collect_used_names(
                     }
                     _ => ResourcesOwner::Form(*form_id),
                 };
-                let accumulated = form_usage.entry(form_owner).or_default();
-                accumulated.fonts.extend(nested.fonts);
-                accumulated.xobjects.extend(nested.xobjects);
+                merge_usage(&mut subtree_usage, form_owner, &nested);
+                for (owner, used) in &subtree_usage {
+                    merge_usage(state.form_usage, *owner, used);
+                }
+                if !subtree_hit_cycle {
+                    state.form_cache.insert(*form_id, Some(subtree_usage));
+                }
             }
             _ => {}
         }
@@ -627,4 +687,86 @@ fn clean_resource_dictionary(resources_dict: &mut Dictionary, usage: &UsedNames)
     }
 
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{dictionary, Stream};
+
+    #[test]
+    fn shared_form_xobject_memoizes_and_cleans_unused_entries() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let used_font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let unused_font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+        });
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! {
+                        "F1" => used_font,
+                        "FUnused" => unused_font,
+                    },
+                },
+            },
+            b"BT /F1 10 Tf (Header) Tj ET\n".to_vec(),
+        ));
+
+        let mut kids = Vec::new();
+        for _ in 0..4 {
+            let content_id = doc.add_object(Stream::new(dictionary! {}, b"/Fm0 Do\n".to_vec()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content_id,
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Fm0" => form_id },
+                },
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => 4,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let (removed, captured) = remove_unused_resources_with_content_cache(&mut doc, true);
+        assert_eq!(removed, 1, "unused font inside shared form must be removed");
+        assert_eq!(captured.len(), 4, "all 4 page contents should be captured");
+
+        let form_stream = doc.objects.get(&form_id).unwrap().as_stream().unwrap();
+        let form_fonts = form_stream
+            .dict
+            .get(b"Resources")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Font")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(form_fonts.has(b"F1"));
+        assert!(!form_fonts.has(b"FUnused"));
+    }
 }

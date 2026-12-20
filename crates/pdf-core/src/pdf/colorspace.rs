@@ -19,7 +19,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use lopdf::{Dictionary, Document, Object, Stream};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+
+/// Document-level decompression cache shared across all image streams in one
+/// preparation pass so shared ICC profiles and Indexed lookup streams only
+/// Flate-decompress once per object id.
+#[derive(Default)]
+pub(crate) struct ColorSpaceResolveCache {
+    #[cfg(feature = "cmyk-cms")]
+    icc_by_object: HashMap<ObjectId, Option<Arc<Vec<u8>>>>,
+    lookup_by_object: HashMap<ObjectId, Option<Arc<Vec<u8>>>>,
+}
 
 /// What the raw decoder should assume, beyond what the stream dict itself
 /// can express.
@@ -148,34 +158,38 @@ pub(crate) fn resolve_image_color_space(
     document: &Document,
     stream: &Stream,
     aliases: &HashMap<Vec<u8>, Object>,
+    cache: &mut ColorSpaceResolveCache,
 ) -> Option<ImageColorSpaceInfo> {
-    let declared = match stream.dict.get(b"ColorSpace") {
-        Ok(value) => value.clone(),
-        Err(_) => return None, // absent defaults to DeviceRGB — dict-driven
+    let Ok(declared) = stream.dict.get(b"ColorSpace") else {
+        return None; // absent defaults to DeviceRGB — dict-driven
     };
 
-    // Name: a device space (handled by the dict-driven path) or an alias.
-    let value = match &declared {
+    // Borrow-first fast path: common device spaces avoid cloning or map lookup.
+    let value: &Object = match declared {
         Object::Name(name) if matches!(name.as_slice(), b"DeviceGray" | b"DeviceRGB") => {
             return None;
         }
-        Object::Name(name) => aliases.get(name)?.clone(),
-        Object::Array(_) => declared.clone(),
+        Object::Name(name) => aliases.get(name)?,
+        Object::Array(_) => declared,
         _ => return None,
     };
 
-    resolve_value(document, &value)
+    resolve_value(document, value, cache)
 }
 
-fn resolve_value(document: &Document, value: &Object) -> Option<ImageColorSpaceInfo> {
+fn resolve_value(
+    document: &Document,
+    value: &Object,
+    cache: &mut ColorSpaceResolveCache,
+) -> Option<ImageColorSpaceInfo> {
     match value {
         // [/ICCBased <ref>] — channel count from the profile stream's /N.
         Object::Array(items) if items.len() == 2 => {
             let (Object::Name(head), Object::Reference(profile_id)) = (&items[0], &items[1]) else {
-                return resolve_indexed(document, value);
+                return resolve_indexed(document, value, cache);
             };
             if head.as_slice() != b"ICCBased" {
-                return resolve_indexed(document, value);
+                return resolve_indexed(document, value, cache);
             }
             let profile = document.objects.get(profile_id)?;
             let Object::Stream(profile) = profile else {
@@ -198,7 +212,7 @@ fn resolve_value(document: &Document, value: &Object) -> Option<ImageColorSpaceI
                 // exactly like the renderers do.
                 4 => Some(ImageColorSpaceInfo {
                     decode: DecodeColorSpace::Cmyk {
-                        icc: icc_profile_bytes(profile),
+                        icc: icc_profile_bytes_cached(*profile_id, profile, cache),
                     },
                     rebuild_color_space: None,
                 }),
@@ -206,14 +220,18 @@ fn resolve_value(document: &Document, value: &Object) -> Option<ImageColorSpaceI
                 _ => None,
             }
         }
-        Object::Array(_) => resolve_indexed(document, value),
+        Object::Array(_) => resolve_indexed(document, value, cache),
         _ => None,
     }
 }
 
 /// [/Indexed <base> <hival> <lookup>] — expand at decode time; the rebuilt
 /// stream declares the base space.
-fn resolve_indexed(document: &Document, value: &Object) -> Option<ImageColorSpaceInfo> {
+fn resolve_indexed(
+    document: &Document,
+    value: &Object,
+    cache: &mut ColorSpaceResolveCache,
+) -> Option<ImageColorSpaceInfo> {
     let Object::Array(items) = value else {
         return None;
     };
@@ -242,7 +260,7 @@ fn resolve_indexed(document: &Document, value: &Object) -> Option<ImageColorSpac
             Object::Name(base) if base.as_slice() == b"DeviceRGB" => (3, None, None),
             Object::Name(base) if base.as_slice() == b"DeviceCMYK" => (4, None, None),
             Object::Array(_) => {
-                let resolved = resolve_value(document, &items[1])?;
+                let resolved = resolve_value(document, &items[1], cache)?;
                 let channels = resolved.decode.channel_count();
                 // Preserve an ICC-based base on the rebuilt stream — unless
                 // the decode converts to RGB (CMYK), where it would
@@ -261,59 +279,81 @@ fn resolve_indexed(document: &Document, value: &Object) -> Option<ImageColorSpac
     // needs at most 256 × base_channels bytes — anything inflating past this
     // loose cap is not a palette.
     const MAX_LOOKUP_BYTES: usize = 4 << 20;
-    let lookup: Vec<u8> = match &items[3] {
-        Object::String(bytes, _) => bytes.clone(),
+    let lookup_arc: Option<Arc<Vec<u8>>>;
+    let lookup: &[u8] = match &items[3] {
+        Object::String(bytes, _) => bytes.as_slice(),
         Object::Reference(lookup_id) => {
-            let lookup_object = document.objects.get(lookup_id)?;
-            let Object::Stream(lookup) = lookup_object else {
-                return None;
+            lookup_arc = if let Some(cached) = cache.lookup_by_object.get(lookup_id) {
+                cached.clone()
+            } else {
+                let extracted = document.objects.get(lookup_id).and_then(|obj| match obj {
+                    Object::Stream(stream) => stream
+                        .get_plain_content_with_limit(MAX_LOOKUP_BYTES)
+                        .ok()
+                        .map(Arc::new),
+                    _ => None,
+                });
+                cache.lookup_by_object.insert(*lookup_id, extracted.clone());
+                extracted
             };
-            lookup.get_plain_content_with_limit(MAX_LOOKUP_BYTES).ok()?
+            lookup_arc.as_deref()?
         }
         _ => return None,
     };
 
     let needed = (hival as usize + 1) * base_channels as usize;
-    if lookup.len() < needed {
+    let palette = if lookup.len() < needed {
         // Spec-short tables are tolerated by readers; pad with zeros rather
         // than refusing a legitimately compressible image.
-        let mut padded = lookup;
+        let mut padded = Vec::with_capacity(needed);
+        padded.extend_from_slice(lookup);
         padded.resize(needed, 0);
-        return Some(ImageColorSpaceInfo {
-            decode: DecodeColorSpace::Indexed {
-                base_channels,
-                palette: padded,
-                base_icc,
-            },
-            rebuild_color_space: rebuild_base.map(|object| (object, base_channels)),
-        });
-    }
+        padded
+    } else {
+        lookup[..needed].to_vec()
+    };
 
     Some(ImageColorSpaceInfo {
         decode: DecodeColorSpace::Indexed {
             base_channels,
-            palette: lookup[..needed].to_vec(),
+            palette,
             base_icc,
         },
         rebuild_color_space: rebuild_base.map(|object| (object, base_channels)),
     })
 }
 
-/// Extract an ICC profile stream's bytes for the CMYK converter. Size-capped
-/// (real profiles are well under 2 MiB; anything bigger is misplaced data)
-/// and only compiled in with `cmyk-cms` — feature-off builds never pay the
-/// extraction or the memory.
+/// Extract an ICC profile stream's bytes for the CMYK converter, caching the
+/// decompressed bytes per object id across the document. Size-capped (real
+/// profiles are well under 2 MiB; anything bigger is misplaced data) and only
+/// compiled in with `cmyk-cms` — feature-off builds never pay the extraction
+/// or the memory.
 #[cfg(feature = "cmyk-cms")]
-fn icc_profile_bytes(profile: &Stream) -> Option<Arc<Vec<u8>>> {
+fn icc_profile_bytes_cached(
+    profile_id: ObjectId,
+    profile: &Stream,
+    cache: &mut ColorSpaceResolveCache,
+) -> Option<Arc<Vec<u8>>> {
+    if let Some(cached) = cache.icc_by_object.get(&profile_id) {
+        return cached.clone();
+    }
     const MAX_ICC_BYTES: usize = 4 << 20;
     // A valid profile starts with a 128-byte header; the limit on the
     // decompression itself replaces the old post-hoc size check.
-    let bytes = profile.get_plain_content_with_limit(MAX_ICC_BYTES).ok()?;
-    (bytes.len() >= 128).then(|| Arc::new(bytes))
+    let extracted = profile
+        .get_plain_content_with_limit(MAX_ICC_BYTES)
+        .ok()
+        .and_then(|bytes| (bytes.len() >= 128).then(|| Arc::new(bytes)));
+    cache.icc_by_object.insert(profile_id, extracted.clone());
+    extracted
 }
 
 #[cfg(not(feature = "cmyk-cms"))]
-fn icc_profile_bytes(_profile: &Stream) -> Option<Arc<Vec<u8>>> {
+fn icc_profile_bytes_cached(
+    _profile_id: ObjectId,
+    _profile: &Stream,
+    _cache: &mut ColorSpaceResolveCache,
+) -> Option<Arc<Vec<u8>>> {
     None
 }
 
@@ -415,4 +455,84 @@ pub(crate) fn stream_channel_decodes(
         }
     }
     Ok(Some(decodes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::dictionary;
+
+    #[test]
+    fn shared_indexed_lookup_stream_is_cached_across_images() {
+        let mut doc = Document::with_version("1.5");
+        let mut lookup = Stream::new(dictionary! {}, vec![10, 20, 30, 40, 50, 60]);
+        let _ = lookup.compress();
+        let lookup_id = doc.add_object(lookup);
+
+        let image = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "ColorSpace" => vec![
+                    Object::Name(b"Indexed".to_vec()),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    Object::Integer(1),
+                    Object::Reference(lookup_id),
+                ],
+            },
+            Vec::new(),
+        );
+
+        let aliases = HashMap::new();
+        let mut cache = ColorSpaceResolveCache::default();
+        let first = resolve_image_color_space(&doc, &image, &aliases, &mut cache)
+            .expect("indexed space resolves");
+        assert!(cache.lookup_by_object.contains_key(&lookup_id));
+        let second = resolve_image_color_space(&doc, &image, &aliases, &mut cache)
+            .expect("cached lookup resolves");
+        assert_eq!(first.decode, second.decode);
+        assert_eq!(cache.lookup_by_object.len(), 1);
+    }
+
+    #[test]
+    fn plain_device_spaces_short_circuit_without_resolving() {
+        let doc = Document::with_version("1.5");
+        let aliases = HashMap::new();
+        let mut cache = ColorSpaceResolveCache::default();
+        for name in [b"DeviceGray".as_slice(), b"DeviceRGB".as_slice()] {
+            let image = Stream::new(
+                dictionary! { "ColorSpace" => Object::Name(name.to_vec()) },
+                Vec::new(),
+            );
+            assert!(resolve_image_color_space(&doc, &image, &aliases, &mut cache).is_none());
+        }
+    }
+
+    #[cfg(feature = "cmyk-cms")]
+    #[test]
+    fn shared_icc_profile_shares_arc_across_images() {
+        let mut doc = Document::with_version("1.5");
+        let mut profile = Stream::new(dictionary! { "N" => 4 }, vec![0x42u8; 256]);
+        let _ = profile.compress();
+        let profile_id = doc.add_object(profile);
+        let image = Stream::new(
+            dictionary! {
+                "ColorSpace" => vec![
+                    Object::Name(b"ICCBased".to_vec()),
+                    Object::Reference(profile_id),
+                ],
+            },
+            Vec::new(),
+        );
+        let aliases = HashMap::new();
+        let mut cache = ColorSpaceResolveCache::default();
+        let first = resolve_image_color_space(&doc, &image, &aliases, &mut cache).unwrap();
+        let second = resolve_image_color_space(&doc, &image, &aliases, &mut cache).unwrap();
+        let (DecodeColorSpace::Cmyk { icc: Some(a) }, DecodeColorSpace::Cmyk { icc: Some(b) }) =
+            (first.decode, second.decode)
+        else {
+            panic!("expected CMYK with ICC profile");
+        };
+        assert!(Arc::ptr_eq(&a, &b), "shared ICC profile must reuse one Arc");
+    }
 }

@@ -5,8 +5,8 @@ description = "Pure-Rust PDF analysis and selective compression engine"
 authors = ["cosct"]
 license = "MIT"
 edition = "2021"
-# Engine-only MSRV (default features). The optional `specta` feature and the
-# desktop shell in src-tauri require a newer toolchain (see src-tauri/Cargo.toml).
+# Engine-only MSRV (default features). Optional codec features (cmyk-cms/lcms2)
+# and downstream desktop/mobile shells declare their own rust-version.
 rust-version = "1.88"
 
 [lib]
@@ -25,9 +25,6 @@ default = ["ccitt", "subset-fonts", "flate2-zlib-ng"]
 # then resolves to lopdf's own default backend (pure-Rust miniz_oxide), so
 # `cargo ndk` cross-compiles with zero cmake/NDK toolchain configuration.
 flate2-zlib-ng = ["dep:flate2"]
-# Derives `specta::Type` on the wire models for TypeScript binding generation
-# in the Tauri app. Off by default to keep the engine dependency-light.
-specta = ["dep:specta"]
 # Fixture builders for tests/benches/examples (`src/testutil.rs`). Enabled by
 # the dev-dependency on itself below, so normal builds never compile it.
 testutil = []
@@ -88,10 +85,6 @@ thiserror = "2"
 # Quick-profile path resolution (`quick-profile.json` under the OS config
 # dir), shared by the CLI reader and the desktop settings writer.
 dirs-next = "2.0"
-# `derive` is required for the `specta::Type` derives on the wire models —
-# without it the feature does not compile standalone (it was masked in the
-# workspace by tauri-specta enabling the derive feature itself).
-specta = { version = "=2.0.0-rc.25", optional = true, features = ["derive"] }
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 # Optional backend switch, not referenced in code: when the `flate2-zlib-ng`
 # feature is on, feature unification switches lopdf's flate2 (stream

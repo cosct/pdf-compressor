@@ -59,8 +59,9 @@ impl CompressionPreset {
 
     /// The preset table — the single source of truth shared by the GUI panel,
     /// the right-click quick mode, and the CLI (0.9.0 unification). Values
-    /// mirror `frontend/src/config/preset-defaults.json`; changing one side
-    /// must change the other (and the user-guide table).
+    /// mirror the preserved `crates/pdf-core/assets/preset-defaults.json`
+    /// compatibility fixture; changing the table requires updating that
+    /// fixture and the user-guide table.
     pub fn default_quality(self) -> u8 {
         match self {
             Self::Conservative => 72,
@@ -431,16 +432,13 @@ mod tests {
 
     #[test]
     fn preset_table_is_the_single_source_of_truth() {
-        // 0.9.0 unification: quality/percent/booleans must mirror
-        // frontend/src/config/preset-defaults.json exactly — same preset,
-        // same effective parameters in the GUI, quick mode, and the CLI.
-        // The JSON is include_str!'d (not re-typed literals): editing one
-        // side without the other fails this test instead of silently
-        // drifting.
-        let json: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../frontend/src/config/preset-defaults.json"
-        ))
-        .expect("preset-defaults.json parses");
+        // The 0.9.0 compatibility snapshot pins the same effective preset
+        // parameters for the GUI, quick mode, and the CLI. Keep the original
+        // JSON fixture rather than weakening this check when retiring the
+        // old frontend.
+        let json: serde_json::Value =
+            serde_json::from_str(include_str!("../../assets/preset-defaults.json"))
+                .expect("preset-defaults.json parses");
         let table = [
             (CompressionPreset::Conservative, 72, 84, false, false),
             (CompressionPreset::Balanced, 60, 68, true, false),

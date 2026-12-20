@@ -2,115 +2,82 @@ name: CI
 
 on:
   push:
-    # gpui-rewrite: the long-lived branch replacing the Tauri shell with a GPUI
-    # one. It has no open PR, so it needs its own push trigger to get CI.
     branches: [main, gpui-rewrite]
   pull_request:
 
-# Least privilege by default; no job in this workflow needs write access.
-# (The audit workflow lives in audit.yml with its own schedule.)
 permissions:
   contents: read
+
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  frontend:
-    name: Frontend (tests, type-check & build)
+  version:
+    name: Native version and repository scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
-
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 22
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint, format & type check (vp check)
-        run: pnpm run check
-
-      - name: Unit tests
-        run: pnpm test
-
-      - name: Type-check and build
-        run: pnpm run build
+      # These scripts use only Node's standard library; there is no npm install.
+      - run: node --test scripts/sync-version.test.mjs
+      - run: python3 -I scripts/test_native_tools.py
+      - run: node scripts/sync-version.mjs --check
+      - name: Assert the legacy desktop implementation is retired
+        run: |
+          test ! -e src-tauri
+          test ! -e frontend
+          test ! -e scripts/visual-reference
 
   rust:
-    name: Rust workspace (clippy & tests)
+    name: Rust workspace and codec regressions
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install Tauri system dependencies
+      - name: Install native rendering and fidelity dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev patchelf
-
-      # `--workspace` below also builds crates/pdf-compressor-gui, which links
-      # xcb and xkbcommon (Wayland and EGL are dlopen'ed at runtime).
-      - name: Install GPUI system dependencies
-        run: sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
-
-      # The engine's fidelity gates rasterize through poppler; the strict
-      # renderer gate (testutil::render_poppler_png) only skips when the
-      # binary is absent, so CI must guarantee it is present.
-      - name: Install poppler for the renderer gates
-        run: sudo apt-get install -y poppler-utils
-
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-
+          sudo apt-get install -y pkg-config cmake libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype6-dev libegl1-mesa-dev libvulkan-dev mesa-vulkan-drivers fonts-noto-core fonts-noto-cjk poppler-utils
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, explicit stable toolchain
         with:
+          toolchain: 1.100.1
           components: clippy, rustfmt
-
-      # No `workspaces`: `cargo test -p pdf-core` resolves the repo-root
-      # workspace, so the cache must target the root target dir (the default).
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Engine optional codec features
+        run: |
+          cargo clippy --locked -p pdf-core --all-targets --features jpx,cmyk-cms -- -D warnings
+          cargo test --locked -p pdf-core --features jpx,cmyk-cms
+      - name: GPUI codec features
+        run: |
+          cargo clippy --locked -p pdf-compressor-gui --all-targets --features jpx,cmyk-cms -- -D warnings
+          cargo test --locked -p pdf-compressor-gui --features jpx,cmyk-cms
+      # TestAppContext covers inputs, not fonts. This separate opt-in test
+      # must use real platform text shaping, a GPU renderer, SVG and PNG pixels.
+      - name: Real offscreen renderer and font smoke
+        id: smoke
+        env:
+          PDF_COMPRESSOR_SMOKE_DIR: ${{ runner.temp }}/gpui-smoke
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY cargo test --locked -p pdf-compressor-gui test_support::tests::native_headless_screenshot_smoke -- --exact --ignored --nocapture
+          test -s "$PDF_COMPRESSOR_SMOKE_DIR/native-smoke.png"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: ${{ !cancelled() && steps.smoke.outcome != 'skipped' }}
+        with:
+          name: native-renderer-smoke
+          path: ${{ runner.temp }}/gpui-smoke/
+          if-no-files-found: error
+          retention-days: 5
 
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Tests
-        run: cargo test --workspace --locked
-
-      # export_bindings (inside the workspace tests above) regenerates the
-      # TypeScript bindings; a non-empty diff means the committed file is
-      # stale — the frontend/backend contract drifted.
-      - name: Bindings freshness
-        run: git diff --exit-code frontend/src/lib/bindings.ts
-
-      # `specta` rides along so the standalone feature combination is
-      # exercised — inside the workspace it is masked by the app's
-      # tauri-specta dependency turning specta's derive feature on.
-      - name: Clippy with the optional features
-        run: cargo clippy -p pdf-core --all-targets --features jpx,cmyk-cms,specta -- -D warnings
-
-      - name: Tests with the optional features
-        run: cargo test -p pdf-core --features jpx,cmyk-cms,specta
-
-      # The desktop shell with the optional features was previously only
-      # compiled by the MSRV check — exercise its cfg(feature) surfaces.
-      - name: Clippy (desktop shell with the optional features)
-        run: cargo clippy -p app --all-targets --features jpx,cmyk-cms -- -D warnings
-
-      - name: Tests (desktop shell with the optional features)
-        run: cargo test -p app --features jpx,cmyk-cms
-
-  # The engine is platform-independent Rust (vendored C via cc/cmake), so it
-  # can run its full suite on the other two desktop platforms without the
-  # webview stack — this is where path-separator and endian drift shows up
-  # before a release build does.
   rust-engine-cross:
     name: Engine tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -118,26 +85,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-          - os: macos-latest
+        os: [windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-
-      # No `workspaces`: the tests run from the repo root, so the engine
-      # builds into the root workspace's target dir (the cache default).
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-
-      # The rereview_* fidelity gates hard-fail without pdftoppm by design
-      # (a silent skip would weaken the renderer contract to nothing), so
-      # every engine leg must provide poppler — main was red 2026-09-20 →
-      # 10-05 on exactly this.
       - name: Install poppler (macOS)
         if: runner.os == 'macOS'
         run: brew install poppler
-
       - name: Install poppler (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -147,144 +104,98 @@ jobs:
           $expected = "7a6f256a0ddf7536182246a5733331bf4677cbcc34f4663774947ad34556c8d0"
           $zip = "$env:RUNNER_TEMP\poppler.zip"
           Invoke-WebRequest -Uri "https://github.com/oschwartz10612/poppler-windows/releases/download/v$tag/Release-$tag.zip" -OutFile $zip
-          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          if ($actual -ne $expected) { throw "poppler-windows SHA256 mismatch: $actual" }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw "poppler-windows SHA256 mismatch" }
           Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\poppler"
           Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\poppler\$dir\Library\bin"
+      - run: cargo test --locked -p pdf-core
+      - run: cargo test --locked -p pdf-core --features jpx,cmyk-cms
 
-      - name: Engine tests (default features)
-        run: cargo test -p pdf-core --locked
-
-      - name: Engine tests (jpx,cmyk-cms)
-        run: cargo test -p pdf-core --features jpx,cmyk-cms
-
-  # The GPUI shell is the only workspace member with a platform-specific
-  # windowing/GPU backend, so it is the one that must be built on all three
-  # desktop targets. The tests run on GPUI's headless test platform: they
-  # need neither a display server nor a GPU.
   gui:
-    name: GPUI shell (${{ matrix.os }})
+    name: GPUI release build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Same runners as the release matrix (release.yml), so a green leg
-          # here means the release build has the toolchain it needs.
-          - os: ubuntu-22.04
-          - os: windows-latest
-          - os: macos-latest
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
       - name: Install GPUI system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
-
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-
+          sudo apt-get install -y pkg-config cmake libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype6-dev libegl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: gui
-
-      - name: Tests (headless)
-        run: cargo test -p pdf-compressor-gui --locked
-
-      - name: Release build
-        run: cargo build -p pdf-compressor-gui --release --locked
-
-      - name: Report binary size
-        shell: bash
-        run: ls -l target/release/pdf-compressor target/release/pdf-compressor.exe 2>/dev/null || true
+      # These tests exercise native input/state contracts; they are not
+      # screenshots or proof that a real GPU works on Windows/macOS runners.
+      - run: cargo test --locked -p pdf-compressor-gui
+      - run: cargo test --locked -p pdf-compressor-gui --features jpx,cmyk-cms
+      - run: cargo build --locked --release -p pdf-compressor-gui --features jpx,cmyk-cms
+      - name: Version entry point without a display server
+        run: cargo run --locked --release -p pdf-compressor-gui --features jpx,cmyk-cms -- --version
 
   msrv:
-    name: MSRV check (${{ matrix.crate }})
+    name: Declared MSRV (${{ matrix.crate }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          # pdf-core's `specta` feature (and the desktop shell) need a newer
-          # toolchain than the engine itself, so only src-tauri checks all features.
           - crate: crates/pdf-core
-            features: ""
-          - crate: src-tauri
-            features: "--all-features"
+            features: ''
+          - crate: crates/pdf-core-ffi
+            features: ''
+          - crate: crates/pdf-compressor-gui
+            features: '--all-features'
+          - crate: xtask
+            features: ''
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install Tauri system dependencies
+      - name: Install GPUI system dependencies
+        if: matrix.crate == 'crates/pdf-compressor-gui'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev patchelf
-
-      - name: Read declared rust-version
+          sudo apt-get install -y pkg-config cmake libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype6-dev libegl1-mesa-dev
+      - name: Read the declared compiler version
         id: msrv
+        env:
+          CRATE: ${{ matrix.crate }}
         run: |
-          msrv=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' ${{ matrix.crate }}/Cargo.toml | head -n1)
-          if [ -z "$msrv" ]; then
-            echo "No rust-version declared in ${{ matrix.crate }}/Cargo.toml" >&2
-            exit 1
-          fi
-          echo "version=$msrv" >> "$GITHUB_OUTPUT"
-
-      # Building with the pinned declared toolchain catches dependencies whose
-      # MSRV slipped past Cargo's semver resolution (e.g. jpeg-encoder 0.7).
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master (toolchain pinned below)
-
+          python3 -I -c 'import os,re,pathlib; text=pathlib.Path(os.environ["CRATE"],"Cargo.toml").read_text(); version=re.search(r"^rust-version\s*=\s*\"([^\"]+)\"",text,re.M); assert version, "Missing rust-version"; print("version="+version.group(1))' >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: msrv
-          # No `workspaces`: both members resolve the repo-root workspace, so
-          # the cache must target the root target dir (the default).
-
-      # `tauri::generate_context!` panics when `frontendDist` is absent, and
-      # this job compiles without the frontend ever being built.
-      - name: Provide a placeholder frontend dist
-        if: matrix.crate == 'src-tauri'
-        run: mkdir -p frontend/dist
-
-      - name: cargo check --locked at declared MSRV
-        working-directory: ${{ matrix.crate }}
-        run: cargo check --locked ${{ matrix.features }}
+      - run: cargo check --locked --manifest-path ${{ matrix.crate }}/Cargo.toml ${{ matrix.features }}
 
   fuzz:
-    name: Fuzz (60s smoke run)
+    name: Fuzz pipeline smoke
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master (nightly install below)
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
         with:
           toolchain: nightly
-
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          # cargo-fuzz builds in the fuzz crate's own workspace (its own
-          # target dir), not the repo-root one the engine tests use.
           workspaces: crates/pdf-core/fuzz
-
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz
-
-      - name: Fuzz the PDF pipeline
+      - run: cargo install cargo-fuzz --locked
+      - name: Check the independent fuzz dependency graph
+        run: cargo +nightly metadata --locked --manifest-path crates/pdf-core/fuzz/Cargo.toml --format-version 1 > /dev/null
+      - name: Exercise path, JPX and bytes entry points
         working-directory: crates/pdf-core
-        run: cargo +nightly fuzz run pipeline -- -max_total_time=45 -rss_limit_mb=2560 -timeout=10
-
-      - name: Fuzz the JPX decode path
-        working-directory: crates/pdf-core
-        run: cargo +nightly fuzz run jpx -- -max_total_time=45 -rss_limit_mb=2560 -timeout=10
-
-      - name: Fuzz the bytes pipeline
-        working-directory: crates/pdf-core
-        run: cargo +nightly fuzz run bytes -- -max_total_time=45 -rss_limit_mb=2560 -timeout=10
+        run: |
+          cargo +nightly fuzz run pipeline -- -max_total_time=45 -rss_limit_mb=2560 -timeout=10
+          cargo +nightly fuzz run jpx -- -max_total_time=45 -rss_limit_mb=2560 -timeout=10
+          cargo +nightly fuzz run bytes -- -max_total_time=45 -rss_limit_mb=2560 -timeout=10
+      - name: Ensure fuzz did not change the audited lock
+        run: git diff --exit-code -- crates/pdf-core/fuzz/Cargo.lock

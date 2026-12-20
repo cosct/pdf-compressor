@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 与 frontend/src/locales/zh-CN.ts 对齐；键集与 values/strings.xml
-         由 crates/pdf-core-ffi/tests/strings_parity.rs 钉死。 -->
+    <!-- 与共享原生错误目录对齐；键集与 values/strings.xml 由
+         crates/pdf-core-ffi/tests/strings_parity.rs 钉死。 -->
     <string name="error_missingInput">所选文件不存在。</string>
     <string name="error_invalidPdfPath">所选文件不是 PDF。</string>
     <string name="error_inputTooLarge">文件大小为 {size}，超过了本设备可安全处理的 {limit} 上限。</string>

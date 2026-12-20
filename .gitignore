@@ -11,9 +11,6 @@ node_modules
 dist
 dist-ssr
 target
-src-tauri/target
-# Release runs (and the release workflow) drop the CLI binary here.
-src-tauri/binaries
 mutants.out
 mutants.out.old
 *.local
@@ -24,7 +21,7 @@ mutants.out.old
 # Local security-scan / hook state
 .mimosa
 
-# The project locks dependencies with pnpm (pnpm-lock.yaml)
+# Node is used only for dependency-free repository scripts.
 package-lock.json
 yarn.lock
 

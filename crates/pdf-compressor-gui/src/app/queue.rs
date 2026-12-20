@@ -180,6 +180,7 @@ impl Queue {
             return false;
         };
         job.settings = settings;
+        job.settings_edited = true;
         job.use_recommended_settings = job.settings.comparable_eq(&job.recommended_settings);
         true
     }
@@ -195,6 +196,7 @@ impl Queue {
         for job in &mut self.jobs {
             if Some(job.id) != selected_id && !job.source_path.as_os_str().is_empty() {
                 job.settings = selected.clone();
+                job.settings_edited = true;
                 job.use_recommended_settings =
                     job.settings.comparable_eq(&job.recommended_settings);
             }
@@ -329,7 +331,7 @@ impl Queue {
     }
 
     pub fn submit_password(&mut self, id: JobId, password: String) -> bool {
-        if self.compression_running {
+        if self.is_locked() {
             return false;
         }
         let Some(job) = self.find_mut(id) else {
@@ -454,6 +456,45 @@ mod tests {
             &path,
             ProgressUpdate::new("analyzing", 40.0)
         ));
+    }
+
+    #[test]
+    fn user_edits_during_analysis_are_preserved_when_analysis_finishes() {
+        let mut queue = Queue::new();
+        let (_, ids) = queue.add_paths([PathBuf::from("/tmp/a.pdf")], &[]);
+        let (token, path, _, _) = queue.begin_analysis(ids[0]).unwrap();
+        let edited = Settings {
+            image_quality: 33,
+            max_image_size_percent: 77,
+            ..Settings::default()
+        };
+        assert!(queue.update_selected_settings(edited));
+        assert!(queue.find(ids[0]).unwrap().settings_edited);
+        let analysis = fake_analysis("maximum", 1600);
+        assert!(queue.finish_analysis(ids[0], token, &path, analysis));
+        let job = queue.find(ids[0]).unwrap();
+        assert_eq!(job.settings.image_quality, 33);
+        assert_eq!(job.settings.max_image_size_percent, 77);
+        assert_eq!(job.recommended_settings.image_quality, 46);
+        assert!(!job.use_recommended_settings);
+    }
+
+    #[test]
+    fn submit_password_is_rejected_while_locked_or_cancelling() {
+        let mut queue = Queue::new();
+        let (_, ids) = queue.add_paths([PathBuf::from("/tmp/locked.pdf")], &[]);
+        queue.find_mut(ids[0]).unwrap().status = JobStatus::Error;
+        queue.compression_running = true;
+        assert!(!queue.submit_password(ids[0], "secret".into()));
+        queue.compression_running = false;
+        queue.cancellation_in_flight = true;
+        assert!(!queue.submit_password(ids[0], "secret".into()));
+        queue.cancellation_in_flight = false;
+        assert!(queue.submit_password(ids[0], "secret".into()));
+        assert_eq!(
+            queue.find(ids[0]).unwrap().password.as_deref(),
+            Some("secret")
+        );
     }
 
     fn fake_analysis(preset: &str, edge: u16) -> AnalysisResponse {

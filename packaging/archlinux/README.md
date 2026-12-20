@@ -4,17 +4,19 @@ Two AUR packages are maintained from this directory:
 
 - `pdf-compressor-bin` — the **binary** package. Its `source` points at the
   `.pkg.tar.zst` published on GitHub Releases, so installing needs no
-  Rust/Node toolchain and no compilation. Template: `PKGBUILD`.
+  Rust toolchain and no compilation. Template: `PKGBUILD`.
 - `pdf-compressor` — the **source** package. Builds the GUI and headless CLI
-  from the tagged source tarball with cargo + pnpm. Template:
+  from the tagged source tarball with Cargo (native GPUI, no frontend build). Template:
   `PKGBUILD.source`.
 
-Both `provides`/`conflicts` on the same name, so switching between them
-replaces the other cleanly. The zst shipped by `-bin` is produced by
-`scripts/build-arch-bundle.sh` — the same makepkg pipeline as a local
-`pnpm run tauri:arch` — and both templates install the same file layout
-(GUI + CLI, desktop entries, Dolphin service menu, Nautilus/Nemo scripts),
-so the packages cannot drift from the deb/appimage bundles.
+Both `provides`/`conflicts` on the same name (and `scripts/build-arch-bundle.sh`
+emits the matching `provides`/`conflicts` on the local `.pkg.tar.zst` too), so
+switching between them replaces the other cleanly. The zst shipped by `-bin` is
+produced by `scripts/build-arch-bundle.sh` from completed GPUI/CLI builds, and
+both templates install the same file layout (GUI + CLI, 32/128/256 icons,
+desktop entries, Dolphin service menu, Nautilus/Nemo scripts and their
+installer, plus full license texts), so the packages cannot drift from the
+deb/appimage bundles.
 
 ## Automated publish (aur-publish workflow)
 
@@ -57,5 +59,13 @@ cd pdf-compressor-bin && git add . && git commit -m "v<version>" && git push
 
 ## Local zst without AUR
 
-`pnpm run tauri:arch` — produces the same package next to the deb/appimage
-bundles in `target/release/bundle/archlinux/`.
+After building `pdf-compressor` (GPUI) and `pdf-compressor-cli`, run
+`bash scripts/build-arch-bundle.sh`. It reads the version from the root
+`package.json`, verifies the GUI package version, and resolves Cargo's actual
+`target_directory`; the default output is `<target>/release/bundle/archlinux/`.
+
+The native packaging task can instead supply staged executables and an output
+directory with `--gui FILE --cli FILE --output-dir DIR --target x86_64-unknown-linux-gnu`.
+Neither path compiles code or installs any
+system packages. The asset name remains
+`pdf-compressor_<version>_amd64.pkg.tar.zst`.

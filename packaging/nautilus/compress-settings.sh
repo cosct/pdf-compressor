@@ -12,7 +12,7 @@ CLI="${PDF_COMPRESSOR_CLI:-pdf-compressor-cli}"
 }
 
 # One path per line; spaces are safe because we read whole lines.
-mapfile -t FILES <<<"$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
+mapfile -t FILES <<<"${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-${NEMO_SCRIPT_SELECTED_FILE_PATHS:-}}"
 ARGS=()
 for file in "${FILES[@]}"; do
   [ -n "$file" ] && ARGS+=("$file")

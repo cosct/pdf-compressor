@@ -2,41 +2,18 @@
   "name": "pdf-compressor",
   "version": "1.0.0",
   "private": true,
-  "description": "A desktop-first PDF compressor built with Vue, Tauri, and Rust.",
+  "description": "A native GPUI PDF compressor with a shared Rust engine, CLI, and Android application.",
   "license": "MIT",
   "author": "cosct",
   "type": "module",
   "scripts": {
-    "dev": "vp -C frontend dev",
-    "build": "vue-tsc -b frontend && vp -C frontend build",
-    "preview": "vp -C frontend preview",
-    "test": "vp -C frontend test run",
-    "check": "vp -C frontend check",
-    "tauri": "tauri",
-    "tauri:build": "tauri build && node scripts/postbuild-portable.mjs",
-    "tauri:arch": "tauri build && bash scripts/build-arch-bundle.sh",
+    "dev": "cargo run --locked -p pdf-compressor-gui",
+    "build": "cargo build --release --locked -p pdf-compressor-gui -p pdf-core --bin pdf-compressor --bin pdf-compressor-cli --features jpx,cmyk-cms",
+    "test": "cargo test --locked --workspace",
+    "check": "cargo clippy --locked --workspace --all-targets -- -D warnings",
     "sync-version": "node scripts/sync-version.mjs",
-    "gate": "bash scripts/quality-gate.sh"
-  },
-  "dependencies": {
-    "@tauri-apps/api": "^2.11.1",
-    "@tauri-apps/plugin-dialog": "^2.7.3",
-    "@tauri-apps/plugin-process": "^2.3.1",
-    "@tauri-apps/plugin-updater": "^2.11.0",
-    "vue": "^3.5.42",
-    "vue-i18n": "^11.4.10"
-  },
-  "devDependencies": {
-    "@tauri-apps/cli": "^2.10.1",
-    "@types/node": "^26.5.0",
-    "@vitejs/plugin-vue": "^6.0.5",
-    "@vue/test-utils": "^2.4.11",
-    "@vue/tsconfig": "^0.9.0",
-    "happy-dom": "^20.14.0",
-    "typescript": "~5.9.3",
-    "vite": "catalog:",
-    "vite-plus": "catalog:",
-    "vue-tsc": "^3.2.5"
-  },
-  "packageManager": "pnpm@11.3.0"
+    "check-version": "node scripts/sync-version.mjs --check",
+    "gate": "bash scripts/quality-gate.sh",
+    "bundle": "node -e \"import('node:child_process').then(({execFileSync})=>{const args=['run','--locked','-p','xtask','--','package']; if(process.platform==='darwin') args.push('--target','universal-apple-darwin'); execFileSync('cargo',args,{stdio:'inherit'});})\""
+  }
 }

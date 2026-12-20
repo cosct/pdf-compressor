@@ -1,52 +1,419 @@
+_version: 1
 app:
-  title: PDF Compressor
-  add_pdfs: Add PDFs
-  compress_selected: Compress selected
-  compress_pending: Compress pending
-  cancel: Cancel
-  conservative: Conservative
-  balanced: Balanced
-  maximum: Maximum
-  custom: Custom
-  apply_to_all: Apply settings to all
-  choose_folder: Choose folder…
-  output_directory: Output directory
-  target_mb: Target size (MB)
-  apply_directory: Apply directory
-  apply_target: Apply target
-  quality: Quality %{value}
-  max_edge: Max edge %{value}%
-  images: Images: %{state}
-  streams: Streams: %{state}
-  strip_metadata: Strip metadata: %{state}
-  grayscale: Grayscale: %{state}
-  subset_fonts: Subset fonts: %{state}
-  cmyk: CMYK conversion: %{state}
-  system_theme: System theme
-  light: Light
-  dark: Dark
-  system_language: System language
-  english: English
-  chinese: 简体中文
-  pdf_password: PDF password
-  retry_analysis: Retry analysis
-  dismiss: Dismiss
-  remove: Remove
-  add_files_hint: Add PDF files to begin.
-  ready_to_analyze: Ready to analyze.
-  compression_finished: Compression finished.
-  no_smaller_output: The original is already smaller; no output was written.
-  saved_percent: Saved %{percent}% to %{path}
+  title: "PDF Compressor"
+  add_pdfs: "Add PDFs"
+  compress_selected: "Compress selected"
+  compress_pending: "Compress pending"
+  cancel: "Cancel"
+  conservative: "Conservative"
+  balanced: "Balanced"
+  maximum: "Maximum"
+  custom: "Custom"
+  apply_to_all: "Apply settings to all"
+  save_preset_defaults: "Save as preset defaults"
+  preset_saved: "Preset defaults saved."
+  choose_folder: "Choose folder…"
+  output_directory: "Output directory"
+  target_mb: "Target size (MB)"
+  apply_directory: "Apply directory"
+  apply_target: "Apply target"
+  quality: "Quality %{value}"
+  max_edge: "Max edge %{value}%"
+  size_decrease: "− image size"
+  size_increase: "+ image size"
+  images: "Images: %{state}"
+  streams: "Streams: %{state}"
+  strip_metadata: "Strip metadata: %{state}"
+  grayscale: "Grayscale: %{state}"
+  bilevel_codec: "Bilevel codec: %{codec}"
+  bilevel_g4: "CCITT G4"
+  bilevel_jpeg: "JPEG"
+  subset_fonts: "Subset fonts: %{state}"
+  cmyk: "CMYK conversion: %{state}"
+  system_theme: "System theme"
+  light: "Light"
+  dark: "Dark"
+  system_language: "System language"
+  english: "English"
+  chinese: "简体中文"
+  pdf_password: "PDF password"
+  retry_analysis: "Retry analysis"
+  dismiss: "Dismiss"
+  remove: "Remove"
+  open_output: "Open compressed file"
+  reveal_output: "Show in folder"
+  add_files_hint: "Add PDF files to begin."
+  ready_to_analyze: "Ready to analyze."
+  compression_finished: "Compression finished."
+  no_smaller_output: "The original is already smaller; no output was written."
+  saved_percent: "Saved %{percent}% to %{path}"
   analyze_summary: "%{pages} pages · %{images} images · %{kind} · recommended %{preset}"
+  analysis_estimate: "Estimated savings: %{percent}% (about %{bytes})"
+  analysis_signals: "Scan confidence %{confidence}% · image coverage %{coverage}%"
+  compression_summary: "%{original} → %{compressed} · saved %{saved} · %{elapsed} ms"
   progress: "%{phase} · %{percent}%"
-  queue_locked: The queue is locked while compression is running.
-  file_picker_error: "File picker: %{error}"
-  directory_picker_error: "Directory picker: %{error}"
-  queue_restore_error: "Queue restore: %{error}"
+  queue_locked: "The queue is locked while compression is running."
+  file_picker_error: "File picker failed: %{error}"
+  directory_picker_error: "Directory picker failed: %{error}"
+  queue_restore_error: "Failed to restore the queue: %{error}"
+  queue_save_error: "Failed to save the queue: %{error}"
   missing_restore: "Skipped %{count} missing PDF file(s) while restoring the queue."
-  scan_pipeline: Scan-heavy document: image and stream optimization are enabled.
-  settings_recommended: The selected settings match the current recommendation.
-  only_session_outputs: Only files produced during this session can be opened.
-  preset_load_error: Failed to load preset settings.
-  on: on
-  off: off
+  scan_pipeline: "Scan-heavy document: image and stream optimization are enabled."
+  settings_recommended: "The selected settings match the current recommendation."
+  only_session_outputs: "Only files produced during this session can be opened."
+  preset_load_error: "Failed to load preset settings."
+  preset_load_failed: "Failed to load preset settings; the original file is unchanged. Explicitly reset defaults to overwrite it. %{error}"
+  quick_settings: "Right-click compression settings"
+  back_to_queue: "Back to queue"
+  quick_description: "Defaults for file-manager actions and CLI quick mode. These do not change the current queue."
+  quick_mode: "Compression mode"
+  quick_target: "Target size"
+  quick_color_mode: "Color mode"
+  quick_color: "Color"
+  quick_gray: "Grayscale (JPEG)"
+  quick_black_white: "Black and white (G4)"
+  quick_follows_presets: "Quality and image size follow saved preset defaults. Edit those parameters in compression settings."
+  quick_note: "Quick mode writes next to each original. Reset clears all quick-mode overrides."
+  quick_save: "Save quick settings"
+  quick_saving: "Saving…"
+  quick_saved: "Quick compression settings saved."
+  quick_reset: "Reset to defaults"
+  quick_reset_done: "Quick-mode overrides cleared; the CLI will use engine defaults."
+  quick_loading: "Loading quick settings…"
+  quick_reload: "Reload"
+  quick_load_failed: "Loading failed; the original profile is unchanged. Retry or explicitly reset to defaults. %{error}"
+  quick_save_failed: "Saving failed; the previous profile is preserved. %{error}"
+  quick_target_invalid: "Enter a finite size greater than 0 and at most 2048 MB (at least 1 byte)."
+  "on": "on"
+  "off": "off"
+update:
+  title: "App updates"
+  current_version: "Current GPUI version: %{version}"
+  check: "Check for updates"
+  checking: "Checking for updates…"
+  idle: "Checks run only when you click. No background update checks."
+  current: "No newer release was found (current version: %{version})."
+  available: "Project version %{version} has been released."
+  unsupported: "Project version %{version} has been released, but the manifest has no package for this platform (%{target})."
+  boundary: "This page checks releases only; it does not download, verify, install, or restart updates. Open the releases page to upgrade manually, or use your package manager."
+  releases: "Open project releases"
+  notes: "Release notes"
+  notes_truncated: "Long release notes were shortened. Read the full notes on the project releases page."
+  network_error: "Update check failed: %{error}"
+  timeout: "Update check timed out. Please try again."
+  http_error: "The update server returned HTTP %{status}. Please try again later."
+  too_large: "The update manifest exceeds the 1 MiB limit."
+  invalid_manifest: "The update manifest is invalid: %{error}"
+  unsafe_url: "The update URL is not a safe HTTPS address."
+  redirect_limit: "The update server redirected too many times."
+  open_failed: "Failed to open project releases: %{error}"
+status:
+  selected: "Waiting"
+  analyzing: "Analyzing"
+  ready: "Ready"
+  compressing: "Compressing"
+  success: "Done"
+  error: "Error"
+phase:
+  queued: "Queued"
+  analyzing: "Analyzing"
+  compressing: "Compressing"
+  writing: "Writing"
+  done: "Done"
+  error: "Error"
+document:
+  text_native: "Native text"
+  mixed: "Mixed document"
+  scan_heavy: "Scan-heavy document"
+analysis:
+  note:
+    structureBased: "Analysis uses PDF structure inspection instead of page rendering."
+    safeOptimization: "Compression focuses on image streams, metadata, and compressible PDF streams."
+    sampledPages: "Large PDF detected, so detailed page inspection sampled %{inspectedPages} of %{pageCount} pages."
+    mixedDocument: "This PDF mixes readable text structure with image-heavy pages, so the recommendation favors a safer first pass."
+    smallPdf: "Small PDFs often have less room to shrink dramatically."
+    encryptedUnlocked: "This PDF used owner-password encryption and was unlocked with the empty user password; the compressed export will be unencrypted."
+  warning:
+    textExtractionFallback: "Some pages could not be fully decoded, so the recommendation stays conservative."
+    textNative: "This file looks mostly text-native, so savings may stay modest."
+    largePageCount: "This PDF has many pages, so preparation and compression may take longer."
+    noImages: "No embedded image objects were detected, so savings may rely on stream compression and metadata cleanup."
+    unsupportedImageCodecs: "%{count} images use codecs (JBIG2, JPX, CCITT) that this version cannot re-encode; they are preserved as-is and excluded from the estimate."
+compress:
+  note:
+    streamDedupe: "Merged %{count} duplicate non-image stream(s) (content, fonts, forms) into shared references."
+    resourcesCleaned: "Removed %{count} unused font/XObject resource entries left behind by earlier edits."
+    fontsSubsetted: "Subset %{count} embedded font(s) to their used glyphs, shedding %{savedKb} KB of font data."
+    appliedProfile: "Applied the '%{preset}' profile with JPEG quality %{quality} and max image edge %{maxImageSizePx} px."
+    safeRewrite: "The optimizer preserves text and vector instructions when a rewrite is not safe."
+    imageSkipSummary: "Suppressed %{count} additional image skip notices to keep the report concise."
+    metadataKept: "Document metadata stayed in place because metadata cleanup was disabled or unavailable."
+    imageDedupe: "Merged %{count} duplicate image objects into shared references."
+    targetAttempt: "Fitting to the target size: trying JPEG quality %{quality} (attempt %{attempt})."
+    targetSizeMet: "Met the %{targetKb} KB target size with JPEG quality %{quality}."
+    decryptedInput: "The input used owner-password encryption and was read with the empty user password; the output is written unencrypted."
+  warning:
+    targetSizeMissed: "Could not reach the %{targetKb} KB target; produced the best achievable result instead."
+    outputNotSmaller: "Optimization could not beat the original %{originalBytes} bytes (best result: %{bestBytes} bytes); nothing was written."
+    imageSkipped: "Skipped image object %{objectId}: %{reason}"
+error:
+  missingInput: "The selected file does not exist: %{path}"
+  invalidPdfPath: "The selected file is not a PDF: %{path}"
+  inputTooLarge: "This file is %{size}, which exceeds the %{limit} limit for safe processing."
+  encryptedPdf: "This PDF uses DRM encryption with an unsupported security handler; it cannot be processed."
+  passwordRequired: "This PDF needs an open password before it can be processed."
+  wrongPassword: "The supplied password did not unlock this PDF."
+  io: "Filesystem operation failed: %{detail}"
+  cancelled: "The active compression task was cancelled."
+  config: "Configuration operation failed: %{detail}"
+  opener: "Failed to open the path with the system handler: %{detail}"
+  pdfBuild: "Failed to build the output PDF: %{detail}"
+
+legacy:
+  locale:
+    label: "Language"
+    en: "English"
+    zh-CN: "简体中文"
+  theme:
+    label: "Theme"
+    system: "System"
+    light: "Light"
+    dark: "Dark"
+  app:
+    alertTitle: "Notice"
+    emptySource: "Not selected"
+    preset:
+      conservative: "Conservative"
+      balanced: "Balanced"
+      maximum: "Maximum"
+      custom: "Custom"
+  header:
+    title: "PDF Compressor"
+    minimize: "Minimize"
+    maximize: "Maximize"
+    restore: "Restore"
+    close: "Close"
+    settings: "Settings"
+    back: "Back"
+  settingsView:
+    title: "Settings"
+  appearance:
+    title: "Appearance"
+  quick:
+    title: "Right-click quick compress"
+    params: "Compression parameters"
+    followsPresets: "Parameters follow the compression preset profiles (read-only); the color mode can be adjusted here, and target-size mode fits the budget with the best achievable quality."
+    save: "Save quick settings"
+    saving: "Saving…"
+    savedTitle: "Quick settings saved"
+    savedBody: "Right-click compression now uses these settings."
+    note: "Applies to right-click actions on this machine."
+  password:
+    title: "Password required"
+    requiredHint: "This PDF is encrypted with an open password. Enter the password to continue."
+    wrongPasswordHint: "That password did not unlock the file. Try again."
+    placeholder: "Open password"
+    submit: "Unlock"
+    cancel: "Cancel"
+  updater:
+    title: "Software update"
+    checkForUpdates: "Check for updates"
+    checking: "Checking…"
+    upToDateTitle: "Up to date"
+    upToDateBody: "You are running the latest version (%{version})."
+    availableTitle: "Update available"
+    availableBody: "Version %{version} is available. Open the releases page to upgrade manually."
+    releases: "Open project releases"
+    later: "Later"
+    failedTitle: "Update check failed"
+    failedBody: "The update check did not complete: %{detail}"
+    unavailableBody: "Updates are not configured for this build."
+  intake:
+    browse: "Browse"
+    browseDisabledPreview: "Browse (desktop only)"
+    invalidDrop: "Only .pdf files allowed"
+  upload:
+    eyebrow: "PDF Upload"
+    dropTitle: "Drop PDF files here"
+    dropHint: "or click the button below to select files"
+    dropHintReady: "Drop more files or use the button to append to the queue"
+    queueHint: "You can keep dropping PDFs anywhere in this area"
+    queueTitle: "File queue"
+    addMore: "Add files"
+    lockedTag: "Compressing"
+    lockedHint: "Queue is locked while compression is running"
+  settings:
+    eyebrow: "Compression Preset"
+    compressionMode: "Compression mode"
+    recommendedBadge: "Recommended"
+    recommendedShort: "Rec"
+    presetGroupLabel: "Compression presets"
+    advancedToggle: "Advanced settings"
+    quality: "Image quality"
+    qualityHint: "JPEG re-encode quality (1–100); lower means smaller files"
+    maxEdge: "Image size cap"
+    maxEdgeHint: "Images with a longer edge are downscaled; the value is a percentage of the document's largest edge"
+    optimizeImages: "Optimize images"
+    optimizeImagesHint: "Re-encode document images to shrink them; off keeps images untouched"
+    compressStreams: "Compress streams"
+    compressStreamsHint: "Apply lossless (Flate) compression to content streams and other compressible objects"
+    stripMetadata: "Remove metadata"
+    stripMetadataHint: "Strip author/producer and other document information from the metadata"
+    colorMode: "Color mode"
+    colorModeColor: "Color"
+    colorModeGray: "Grayscale"
+    colorModeBw: "Black & white (G4)"
+    subsetFonts: "Subset fonts"
+    subsetFontsHint: "Trim embedded fonts to the glyphs the document actually uses"
+    cmykConversion: "Convert CMYK images"
+    cmykConversionHint: "Re-encode CMYK images as RGB, matching how color-managed viewers render them (on by default; grayscale mode always converts)"
+    cmykConversionBuildMissing: "This build does not include the color-conversion component, so CMYK images stay as-is regardless of this switch (official installers include it; source builds need the cmyk-cms feature)"
+    outputDir: "Output directory"
+    outputDirDefault: "Same as source"
+    outputDirBrowse: "Browse"
+    targetMode: "Target size"
+    targetSizeUnit: "Unit"
+    targetSizeOff: "Off"
+    targetSizeInvalid: "Enter a size between 0.1 and 2048 MB."
+    savePreset: "Save preset"
+    resetPresets: "Reset defaults"
+    applyToAll: "Apply to all"
+    applyToAllHintSingle: "Add at least two files to apply settings to all."
+    presetSavedTitle: "Preset saved"
+    presetSavedBody: "The current quality and max-edge settings were saved to this preset."
+  queue:
+    count: "%{count} item | %{count} items"
+    overrideTag: "Custom settings"
+    delete: "Delete"
+    contextMenuLabel: "Queue item actions"
+    openCompressedFile: "Open compressed PDF"
+    openCompressedFolder: "Open containing folder"
+    pageCount: "%{count} page | %{count} pages"
+    status:
+      selected: "Waiting"
+      analyzing: "Analyzing"
+      ready: "Ready"
+      compressing: "Compressing"
+      success: "Done"
+      error: "Error"
+    detail:
+      selected: "Added to queue"
+      analyzing: "Analyzing structure"
+      ready: "Ready to compress"
+      compressing: "Creating copy"
+      success: "Compression done"
+      error: "Needs attention"
+  activity:
+    eyebrow: "Activity"
+    liveLabel: "Status"
+    metricSavings: "Saved"
+    metricProgress: "Progress"
+    metricQueued: "Queued"
+    metricCompleted: "Done"
+    startCompression: "Start compression"
+    startCompressionAll: "Compress all (%{count})"
+    compressSelected: "Compress selected only"
+    recompress: "Re-compress"
+    cancel: "Cancel compression"
+    outputLocked: "Output directory is locked while compression is running."
+    outputDirDesktopOnly: "Choosing an output directory is only available in the native desktop app."
+    report:
+      savedValue: "%{size} saved"
+      elapsedValue: "took %{time}"
+      imagesValue: "%{recompressed} images recompressed, %{skipped} skipped"
+      dedupValue: "%{count} duplicates merged"
+      streamsValue: "%{count} streams compressed"
+    states:
+      idleTitle: "Waiting for file"
+      selectedTitle: "File ready"
+      analyzingTitle: "Analyzing"
+      readyTitle: "Ready to compress"
+      compressingTitle: "Compressing"
+      successTitle: "Done"
+      errorTitle: "Error"
+  composable:
+    notices:
+      backendNoteTitle: "Processing note"
+      restoreSkippedTitle: "Queue restored"
+      restoreSkippedBody: "%{count} file(s) from the last session could not be found and were skipped."
+      scanPipelineTitle: "Scanned-document mode"
+      scanPipelineBody: "This file looks scan-heavy, so the scanned-document pipeline (forced image and stream optimization) was used."
+    errors:
+      backendFallback: "The desktop service returned an unknown error."
+      browseRequiresDesktop: "File browsing is only available in the native desktop app."
+      queueLocked: "Files cannot be added while a compression run is in progress."
+  backend:
+    "analysis.note.structureBased":
+      body: "Analysis uses PDF structure inspection instead of page rendering."
+    "analysis.note.safeOptimization":
+      body: "Compression focuses on image streams, metadata, and compressible PDF streams."
+    "analysis.note.sampledPages":
+      body: "Large PDF detected, so detailed page inspection sampled %{inspectedPages} of %{pageCount} pages."
+    "analysis.warning.textExtractionFallback":
+      body: "Some pages could not be fully decoded, so the recommendation stays conservative."
+    "analysis.warning.textNative":
+      body: "This file looks mostly text-native, so savings may stay modest."
+    "analysis.warning.largePageCount":
+      body: "This PDF has many pages, so preparation and compression may take longer."
+    "analysis.warning.noImages":
+      body: "No embedded image objects were detected, so savings may rely on stream compression and metadata cleanup."
+    "analysis.note.mixedDocument":
+      body: "This PDF mixes readable text structure with image-heavy pages, so the recommendation favors a safer first pass."
+    "analysis.note.smallPdf":
+      body: "Small PDFs often have less room to shrink dramatically."
+    "analysis.warning.unsupportedImageCodecs":
+      body: "%{count} images use codecs (JBIG2, JPX, CCITT) that this version cannot re-encode; they are preserved as-is and excluded from the estimate."
+    "compress.note.streamDedupe":
+      body: "Merged %{count} duplicate non-image stream(s) (content, fonts, forms) into shared references."
+    "compress.note.resourcesCleaned":
+      body: "Removed %{count} unused font/XObject resource entries left behind by earlier edits."
+    "compress.note.fontsSubsetted":
+      body: "Subset %{count} embedded font(s) to their used glyphs, shedding %{savedKb} KB of font data."
+    "analysis.note.encryptedUnlocked":
+      body: "This PDF used owner-password encryption and was unlocked with the empty user password; the compressed export will be unencrypted."
+    "compress.note.appliedProfile":
+      body: "Applied the '%{preset}' profile with JPEG quality %{quality} and max image edge %{maxImageSizePx} px."
+    "compress.note.safeRewrite":
+      body: "The optimizer preserves text and vector instructions when a rewrite is not safe."
+    "compress.note.imageSkipSummary":
+      body: "Suppressed %{count} additional image skip notices to keep the report concise."
+    "compress.note.metadataKept":
+      body: "Document metadata stayed in place because metadata cleanup was disabled or unavailable."
+    "compress.note.imageDedupe":
+      body: "Merged %{count} duplicate image objects into shared references."
+    "compress.note.targetAttempt":
+      body: "Fitting to the target size: trying JPEG quality %{quality} (attempt %{attempt})."
+    "compress.note.targetSizeMet":
+      body: "Met the %{targetKb} KB target size with JPEG quality %{quality}."
+    "compress.warning.targetSizeMissed":
+      body: "Could not reach the %{targetKb} KB target; produced the best achievable result instead."
+    "compress.note.decryptedInput":
+      body: "The input used owner-password encryption and was read with the empty user password; the output is written unencrypted."
+    "compress.warning.outputNotSmaller":
+      body: "Optimization could not beat the original %{originalBytes} bytes (best result: %{bestBytes} bytes); nothing was written."
+    "compress.warning.imageSkipped":
+      body: "Skipped image object %{objectId}: %{reason}"
+  error:
+    "error.missingInput":
+      body: "The selected file does not exist: %{path}"
+    "error.invalidPdfPath":
+      body: "The selected file is not a PDF: %{path}"
+    "error.inputTooLarge":
+      body: "This file is %{size}, which exceeds the %{limit} limit for safe processing."
+    "error.encryptedPdf":
+      body: "This PDF uses DRM encryption with an unsupported security handler; it cannot be processed."
+    "error.passwordRequired":
+      body: "This PDF needs an open password before it can be processed."
+    "error.wrongPassword":
+      body: "The supplied password did not unlock this PDF."
+    "error.io":
+      body: "Filesystem operation failed: %{detail}"
+    "error.cancelled":
+      title: "Cancelled"
+      body: "The active compression task was cancelled."
+    "error.config":
+      body: "Configuration operation failed: %{detail}"
+    "error.opener":
+      body: "Failed to open the path with the system handler: %{detail}"
+    "error.pdfBuild":
+      body: "Failed to build the output PDF: %{detail}"
