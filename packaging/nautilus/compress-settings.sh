@@ -5,21 +5,25 @@
 set -euo pipefail
 
 CLI="${PDF_COMPRESSOR_CLI:-pdf-compressor-cli}"
-[ -x "$(command -v "$CLI")" ] || {
+[ -x "$(command -v "$CLI" 2>/dev/null || true)" ] || {
   notify-send -a "PDF Compressor" -u critical "PDF compression failed" \
     "pdf-compressor-cli is not installed or not on PATH" 2>/dev/null || true
   exit 1
 }
 
-# One path per line; spaces are safe because we read whole lines.
-mapfile -t FILES <<<"${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-${NEMO_SCRIPT_SELECTED_FILE_PATHS:-}}"
+# Prefer raw argv ("$@") when provided by Nautilus/Nemo so legal Unix filenames
+# containing newlines are never split; fall back to the newline-delimited env
+# variable only when invoked without positional arguments.
 ARGS=()
-for file in "${FILES[@]}"; do
-  [ -n "$file" ] && ARGS+=("$file")
-done
+if [ "$#" -gt 0 ]; then
+  ARGS=("$@")
+else
+  mapfile -t FILES <<<"${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-${NEMO_SCRIPT_SELECTED_FILE_PATHS:-}}"
+  for file in "${FILES[@]}"; do
+    [ -n "$file" ] && ARGS+=("$file")
+  done
+fi
 
 [ "${#ARGS[@]}" -gt 0 ] || exit 0
 
-# --no-notify: this script shows its own feedback (quiet mode avoids a
-# notification race with the file manager's own popup).
-"$CLI" quick --no-notify "${ARGS[@]}"
+"$CLI" quick "${ARGS[@]}"

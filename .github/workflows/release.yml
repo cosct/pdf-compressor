@@ -191,10 +191,12 @@ jobs:
           path: target/xtask/dist
       - name: Prepare the pinned legacy-compatible signer
         run: python3 -I scripts/install-native-tools.py --group signing --output "$RUNNER_TEMP/native-tools" --github-path
+      - name: Build xtask signer without exposing signing secrets to Cargo build scripts
+        run: cargo build --locked -p xtask
       - name: Produce signed metadata only after all native assets exist
         env:
           # Existing secret names preserve the old public-key trust chain;
-          # no desktop framework or bundler depends on those names.
+          # scoped strictly to the already-compiled xtask binary (never Cargo compilation).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RELEASE_TAG: ${{ needs.verify-version.outputs.tag }}
@@ -204,7 +206,7 @@ jobs:
           [ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$(git rev-parse --verify 'HEAD^{commit}')" ] || { printf 'The release tag moved away from this source.\n' >&2; exit 1; }
           ./scripts/release-notes.sh "$RELEASE_TAG" > "$RUNNER_TEMP/native-release-notes.md"
           printf '\nNative SHA256SUMS covers desktop artifacts and update metadata only; Android signing and checksums remain separate.\n' >> "$RUNNER_TEMP/native-release-notes.md"
-          cargo run --locked -p xtask -- finalize --assets-dir "$CARGO_TARGET_DIR/xtask/dist" --tag "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/native-release-notes.md" --pub-date "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          "$CARGO_TARGET_DIR/debug/xtask" finalize --assets-dir "$CARGO_TARGET_DIR/xtask/dist" --tag "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/native-release-notes.md" --pub-date "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       - name: Update only a draft release with the validated native artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -213,15 +215,77 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
           [ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$(git rev-parse --verify 'HEAD^{commit}')" ] || { printf 'The release tag moved before upload.\n' >&2; exit 1; }
-          if state=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
-            [ "$state" = true ] || { printf 'Refusing to overwrite a public release.\n' >&2; exit 1; }
-            gh release view "$RELEASE_TAG" --json assets > "$RUNNER_TEMP/existing-draft-assets.json"
-            python3 -I -c 'import os,json,pathlib; root=pathlib.Path(os.environ["CARGO_TARGET_DIR"])/"xtask/dist"; current={p.name for p in root.iterdir() if p.is_file()}; assets=json.loads(pathlib.Path(os.environ["RUNNER_TEMP"],"existing-draft-assets.json").read_text())["assets"]; suffixes=(".exe",".deb",".appimage",".dmg",".app.tar.gz",".pkg.tar.zst",".zip",".sig"); stale=[a["name"] for a in assets if a["name"] not in current and a["name"].lower().endswith(suffixes) and ".apk" not in a["name"].lower()]; assert not stale, "Unrecognized legacy desktop assets require explicit review/removal: "+repr(stale)'
+
+          # Pin mutations to the numeric draft release ID and verify draft status
+          # before replacing any asset and again after upload completes so a
+          # concurrent external publish can never be silently clobbered.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases" > "$RUNNER_TEMP/all-releases.json"
+          python3 -I - "$RUNNER_TEMP/all-releases.json" "$RUNNER_TEMP/draft-plan.json" <<'PY'
+          import json, os, pathlib, sys
+          pages = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          releases = [r for page in pages for r in (page if isinstance(page, list) else [page])]
+          tag = os.environ["RELEASE_TAG"]
+          matching = [r for r in releases if r.get("tag_name") == tag]
+          published = [r for r in matching if not r.get("draft")]
+          assert not published, f"Refusing to overwrite a public release for {tag}"
+          assert len(matching) <= 1, f"Multiple draft releases exist for {tag}; resolve manually"
+          root = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "xtask/dist"
+          current = {p.name for p in root.iterdir() if p.is_file()}
+          plan = {"release_id": None, "delete_asset_ids": []}
+          if matching:
+              draft = matching[0]
+              assets = draft.get("assets", [])
+              suffixes = (".exe", ".deb", ".appimage", ".dmg", ".app.tar.gz", ".pkg.tar.zst", ".zip", ".sig")
+              stale = [a["name"] for a in assets if a["name"] not in current and a["name"].lower().endswith(suffixes) and ".apk" not in a["name"].lower()]
+              assert not stale, "Unrecognized legacy desktop assets require explicit review/removal: " + repr(stale)
+              plan["release_id"] = draft["id"]
+              plan["delete_asset_ids"] = [a["id"] for a in assets if a["name"] in current]
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(plan))
+          PY
+
+          release_id=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["release_id"] or "")' "$RUNNER_TEMP/draft-plan.json")
+          if [ -z "$release_id" ]; then
+            release_id=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$RELEASE_TAG" \
+              -f target_commitish="$GITHUB_SHA" \
+              -f name="PDF Compressor $RELEASE_TAG" \
+              -F draft=true \
+              -F body=@"$RUNNER_TEMP/native-release-notes.md" \
+              --jq .id)
           else
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "PDF Compressor $RELEASE_TAG" --notes-file "$RUNNER_TEMP/native-release-notes.md"
+            # Re-verify draft state immediately before mutating existing draft assets.
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq .draft)" = true ] || {
+              printf 'Draft release %s was published concurrently; aborting before asset replacement.\n' "$release_id" >&2
+              exit 1
+            }
+            for asset_id in $(python3 -I -c 'import json,sys; print("\n".join(str(x) for x in json.load(open(sys.argv[1]))["delete_asset_ids"]))' "$RUNNER_TEMP/draft-plan.json"); do
+              [ -n "$asset_id" ] || continue
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+            done
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+              -f target_commitish="$GITHUB_SHA" \
+              -F body=@"$RUNNER_TEMP/native-release-notes.md" \
+              --jq .draft | grep -qx 'true'
           fi
-          gh release upload "$RELEASE_TAG" "$CARGO_TARGET_DIR"/xtask/dist/* --clobber
-          gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" --notes-file "$RUNNER_TEMP/native-release-notes.md"
+
+          for file in "$CARGO_TARGET_DIR"/xtask/dist/*; do
+            [ -f "$file" ] || continue
+            name=$(basename "$file")
+            encoded_name=$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$name")
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq .draft)" = true ] || {
+              printf 'Draft release %s ceased to be a draft during upload; aborting.\n' "$release_id" >&2
+              exit 1
+            }
+            gh api --method POST \
+              -H "Content-Type: application/octet-stream" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?name=$encoded_name" \
+              --input "$file" >/dev/null
+          done
+
+          [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq .draft)" = true ] || {
+            printf 'Draft release %s ceased to be a draft after upload.\n' "$release_id" >&2
+            exit 1
+          }
       # AUR publication stays in aur-publish.yml, triggered only after this
       # draft is explicitly made public. Android signing remains independent.
 

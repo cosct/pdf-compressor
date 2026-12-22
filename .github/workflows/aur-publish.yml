@@ -20,6 +20,12 @@ on:
 permissions:
   contents: read
 
+# Serialize AUR updates across releases so two closely spaced publications never
+# race on AUR git history or overwrite a newer version with an older one.
+concurrency:
+  group: aur-publish
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Push pdf-compressor + pdf-compressor-bin to the AUR
@@ -30,12 +36,12 @@ jobs:
       AUR_SSH_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
     steps:
       # actions/checkout runs inside the container and uses the image's git —
-      # base-devel ships neither git nor openssh; curl verifies the release
-      # assets anonymously before anything is pushed.
+      # base-devel ships neither git nor openssh; curl + minisign + python
+      # verify the signed release SHA256SUMS trust chain before anything is pushed.
       - name: Install container tools
         run: |
           pacman -Sy --noconfirm archlinux-keyring
-          pacman -Syu --noconfirm git openssh curl
+          pacman -Syu --noconfirm git openssh curl minisign python
 
       # The tag's tree is what the source package builds from — check out the
       # released tag, not the branch head.
@@ -43,7 +49,7 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name }}
 
-      - name: Resolve and verify the release assets
+      - name: Resolve and cryptographically verify the release assets
         env:
           # Passed through the environment, never interpolated into the
           # script — dispatch inputs are an injection surface otherwise.
@@ -54,18 +60,46 @@ jobs:
           version="${tag#v}"
           repo="https://github.com/${GITHUB_REPOSITORY}"
 
-          zst_url="${repo}/releases/download/${tag}/pdf-compressor_${version}_amd64.pkg.tar.zst"
+          zst_name="pdf-compressor_${version}_amd64.pkg.tar.zst"
+          zst_url="${repo}/releases/download/${tag}/${zst_name}"
+          sums_url="${repo}/releases/download/${tag}/SHA256SUMS"
+          sums_sig_url="${repo}/releases/download/${tag}/SHA256SUMS.sig"
           src_url="${repo}/archive/refs/tags/${tag}.tar.gz"
 
-          # Anonymous verification with retries — the whole point of
-          # publishing after the release: if either URL is not yet publicly
-          # downloadable, fail here instead of breaking AUR installs.
+          # Anonymous download with retries — verify public availability AND
+          # validate the minisign-signed SHA256SUMS trust chain pinned in
+          # packaging/release.json before trusting the binary checksum.
           curl -fsSL --retry 5 --retry-delay 5 -o /tmp/bin.zst "$zst_url"
+          curl -fsSL --retry 5 --retry-delay 5 -o /tmp/SHA256SUMS "$sums_url"
+          curl -fsSL --retry 5 --retry-delay 5 -o /tmp/SHA256SUMS.sig "$sums_sig_url"
           curl -fsSL --retry 5 --retry-delay 5 -o /tmp/source.tar.gz "$src_url"
+
+          python3 -I - <<'PY'
+          import base64, json, pathlib
+          cfg = json.loads(pathlib.Path("packaging/release.json").read_text())
+          pub = base64.b64decode(cfg["updater_public_key"].strip(), validate=True)
+          pathlib.Path("/tmp/release.pub").write_bytes(pub)
+          sig_b64 = pathlib.Path("/tmp/SHA256SUMS.sig").read_text().strip()
+          sig = base64.b64decode(sig_b64, validate=True)
+          pathlib.Path("/tmp/SHA256SUMS.minisig").write_bytes(sig)
+          PY
+
+          minisign -Vm /tmp/SHA256SUMS -p /tmp/release.pub -x /tmp/SHA256SUMS.minisig
+
+          signed_zst_sha=$(awk -v target="$zst_name" '$2 == target { print $1 }' /tmp/SHA256SUMS)
+          [ -n "$signed_zst_sha" ] || {
+            echo "::error::${zst_name} not found in verified SHA256SUMS" >&2
+            exit 1
+          }
+          actual_zst_sha=$(sha256sum /tmp/bin.zst | cut -d' ' -f1)
+          [ "$actual_zst_sha" = "$signed_zst_sha" ] || {
+            echo "::error::${zst_name} sha256 mismatch against verified SHA256SUMS" >&2
+            exit 1
+          }
 
           {
             echo "VERSION=${version}"
-            echo "ZST_SHA=$(sha256sum /tmp/bin.zst | cut -d' ' -f1)"
+            echo "ZST_SHA=${signed_zst_sha}"
             echo "SRC_SHA=$(sha256sum /tmp/source.tar.gz | cut -d' ' -f1)"
           } >> "$GITHUB_ENV"
 
@@ -88,10 +122,22 @@ jobs:
 
           publish() {
             local aur_name="$1" template="$2" version="$3" sha="$4"
-            local work
+            local work current_ver cmp
             work=$(mktemp -d)
             chmod 777 "$work"
             git clone "ssh://aur@aur.archlinux.org/${aur_name}.git" "$work/aur"
+
+            # Refuse to downgrade an already-newer version published on the AUR.
+            if [ -f "$work/aur/PKGBUILD" ]; then
+              current_ver=$(sed -n 's/^pkgver=//p' "$work/aur/PKGBUILD" | head -n1)
+              if [ -n "$current_ver" ]; then
+                cmp=$(vercmp "$version" "$current_ver")
+                if [ "$cmp" -lt 0 ]; then
+                  echo "::error::Refusing to downgrade ${aur_name} from ${current_ver} to ${version}" >&2
+                  exit 1
+                fi
+              fi
+            fi
 
             sed -e "s/^pkgver=.*/pkgver=${version}/" \
                 -e "s/^sha256sums=.*/sha256sums=('${sha}')/" \

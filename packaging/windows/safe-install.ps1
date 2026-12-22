@@ -126,13 +126,29 @@ function Get-UninstallRecords {
     }
 }
 
+function Unquote-RegistryPath([string] $Path) {
+    # Legacy Tauri NSIS installers wrote InstallLocation wrapped in one outer
+    # pair of double quotes (e.g. "C:\Users\...\PDF Compressor"). Strictly
+    # unwrap a single matched outer pair and reject unbalanced or embedded quotes
+    # before handing the path to Resolve-InstallDirectory.
+    if ([string]::IsNullOrEmpty($Path)) { return '' }
+    if ($Path.Length -ge 2 -and $Path.StartsWith('"') -and $Path.EndsWith('"')) {
+        $Inner = $Path.Substring(1, $Path.Length - 2)
+        if ($Inner.Contains('"')) { throw 'Registry installation path contains invalid quotes.' }
+        return $Inner
+    }
+    if ($Path.Contains('"')) { throw 'Registry installation path contains unbalanced quotes.' }
+    return $Path
+}
+
 function Test-LegacyRecord($Record, [string] $Full) {
     # Discover names rather than guessing an old product/GUID uninstall key.
     # This intentionally does not adopt entries with incomplete/different
     # metadata; a real old installer baseline must verify those separately.
     try {
         if ($Record.DisplayName -cne $script:ProductName -or $Record.Publisher -cne 'cosct') { return $false }
-        if (-not $script:PathComparer.Equals((Resolve-InstallDirectory $Record.InstallLocation), $Full)) { return $false }
+        $InstallLocation = Resolve-InstallDirectory (Unquote-RegistryPath $Record.InstallLocation)
+        if (-not $script:PathComparer.Equals($InstallLocation, $Full)) { return $false }
         Assert-InstallationFiles $Full
         $App = Join-Path $Full 'app.exe'
         $Uninstaller = Join-Path $Full 'uninstall.exe'
@@ -148,7 +164,8 @@ function Test-LegacyRecord($Record, [string] $Full) {
 function Test-OwnedRecord($Record, [string] $Full) {
     try {
         if ($Record.PDFCompressorOwner -cne $script:Identifier -or $Record.DisplayName -cne $script:ProductName) { return $false }
-        if (-not $script:PathComparer.Equals((Resolve-InstallDirectory $Record.InstallLocation), $Full)) { return $false }
+        $InstallLocation = Resolve-InstallDirectory (Unquote-RegistryPath $Record.InstallLocation)
+        if (-not $script:PathComparer.Equals($InstallLocation, $Full)) { return $false }
         return ($null -ne (Read-InstallMarker $Full))
     } catch { return $false }
 }
@@ -156,7 +173,7 @@ function Test-OwnedRecord($Record, [string] $Full) {
 function Find-InstalledDirectory {
     $Paths = [Collections.Generic.HashSet[string]]::new($script:PathComparer)
     foreach ($Record in @(Get-UninstallRecords)) {
-        try { $Full = Resolve-InstallDirectory $Record.InstallLocation } catch { continue }
+        try { $Full = Resolve-InstallDirectory (Unquote-RegistryPath $Record.InstallLocation) } catch { continue }
         if ((Test-OwnedRecord $Record $Full) -or (Test-LegacyRecord $Record $Full)) { [void] $Paths.Add($Full) }
     }
     if ($Paths.Count -gt 1) { throw 'Multiple validated installations exist; choose the intended directory explicitly.' }

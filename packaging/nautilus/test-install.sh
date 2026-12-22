@@ -38,13 +38,13 @@ fi
 [[ ! -e "$scratch/outside-marker" ]]
 
 cli="$scratch/cli with 'quotes'"
-printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$@" >"${ARGS_LOG:?}"' >"$cli"
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\0" "$@" >"${ARGS_LOG:?}"' >"$cli"
 chmod 755 "$cli"
 export PDF_COMPRESSOR_CLI="$cli" ARGS_LOG="$scratch/args"
 export NAUTILUS_SCRIPT_SELECTED_FILE_PATHS=$'/test/My PDF.pdf\n/test/中文 & quoted.pdf\n'
 for name in "${names[@]}"; do
   bash "$here/$name.sh"
-  expected=(quick --no-notify)
+  expected=(quick)
   case "$name" in
     compress-maximum) expected+=(--preset maximum) ;;
     compress-scanned-grayscale) expected+=(--grayscale) ;;
@@ -52,9 +52,28 @@ for name in "${names[@]}"; do
     compress-target-5mb) expected+=(--target-size 5MB) ;;
   esac
   expected+=('/test/My PDF.pdf' '/test/中文 & quoted.pdf')
-  printf '%s\n' "${expected[@]}" >"$scratch/expected"
+  printf '%s\0' "${expected[@]}" >"$scratch/expected"
   cmp "$scratch/expected" "$ARGS_LOG"
 done
+
+# Prefer raw argv when supplied — legal Unix filenames containing newlines stay intact.
+newline_file=$'/test/line1\nline2.pdf'
+for name in "${names[@]}"; do
+  rm -f "$ARGS_LOG"
+  NAUTILUS_SCRIPT_SELECTED_FILE_PATHS=$'/ignored/env.pdf\n' \
+    bash "$here/$name.sh" "$newline_file" '/test/second.pdf'
+  expected=(quick)
+  case "$name" in
+    compress-maximum) expected+=(--preset maximum) ;;
+    compress-scanned-grayscale) expected+=(--grayscale) ;;
+    compress-scanned-g4) expected+=(--bilevel g4) ;;
+    compress-target-5mb) expected+=(--target-size 5MB) ;;
+  esac
+  expected+=("$newline_file" '/test/second.pdf')
+  printf '%s\0' "${expected[@]}" >"$scratch/expected"
+  cmp "$scratch/expected" "$ARGS_LOG"
+done
+
 rm -f "$ARGS_LOG"
 NAUTILUS_SCRIPT_SELECTED_FILE_PATHS='' bash "$here/compress-settings.sh"
 [[ ! -e "$ARGS_LOG" ]]
@@ -72,7 +91,7 @@ for name in "${names[@]}"; do
   env -u NAUTILUS_SCRIPT_SELECTED_FILE_PATHS \
     NEMO_SCRIPT_SELECTED_FILE_PATHS=$'/nemo/First File.pdf\n/nemo/报告.pdf\n' \
     bash "$here/$name.sh"
-  expected=(quick --no-notify)
+  expected=(quick)
   case "$name" in
     compress-maximum) expected+=(--preset maximum) ;;
     compress-scanned-grayscale) expected+=(--grayscale) ;;
@@ -80,7 +99,7 @@ for name in "${names[@]}"; do
     compress-target-5mb) expected+=(--target-size 5MB) ;;
   esac
   expected+=('/nemo/First File.pdf' '/nemo/报告.pdf')
-  printf '%s\n' "${expected[@]}" >"$scratch/expected"
+  printf '%s\0' "${expected[@]}" >"$scratch/expected"
   cmp "$scratch/expected" "$ARGS_LOG"
 done
 

@@ -374,7 +374,7 @@ pub fn required_paths(release: &ReleaseConfig, target: Target) -> Vec<PathBuf> {
                 format!("{app}/Contents/Resources/LICENSE-APACHE.txt"), format!("{app}/Contents/Resources/LICENSE-LUCIDE.txt"),
                 format!("{app}/Contents/Resources/quick-action/install.sh"),
                 format!("{app}/Contents/Resources/quick-action/Compress with PDF Compressor.workflow/Contents/Info.plist"),
-                format!("{app}/Contents/Resources/quick-action/Compress with PDF Compressor.workflow/Contents/document.wfdesc")]
+                format!("{app}/Contents/Resources/quick-action/Compress with PDF Compressor.workflow/Contents/document.wflow")]
         }
         _ => Vec::new(),
     };

@@ -60,7 +60,7 @@ assert_plain_path() {
     path=${path%/*}
   done
 }
-for path in "$TARGET" "$TARGET/Contents" "$TARGET/Contents/Info.plist" "$TARGET/Contents/document.wfdesc"; do
+for path in "$TARGET" "$TARGET/Contents" "$TARGET/Contents/Info.plist" "$TARGET/Contents/document.wflow" "$TARGET/Contents/document.wfdesc"; do
   assert_plain_path "$path"
 done
 [[ ! -e "$TARGET" || -d "$TARGET" ]] || fail 'the workflow path is an existing file'
@@ -73,12 +73,14 @@ PLUTIL=$(command -v plutil) || fail 'macOS plutil is required to edit/validate t
 plist_string() { "$PLUTIL" -extract "$2" raw -o - "$1" 2>/dev/null; }
 assert_owned_workflow() {
   local owner='' name='' action='' menu='' message='' source='' header='' body='' expected=''
-  [[ -f "$TARGET/Contents/Info.plist" && -f "$TARGET/Contents/document.wfdesc" ]] || fail 'refusing an incomplete/unowned existing workflow'
+  [[ -f "$TARGET/Contents/Info.plist" ]] || fail 'refusing an incomplete/unowned existing workflow'
+  [[ -f "$TARGET/Contents/document.wflow" || -f "$TARGET/Contents/document.wfdesc" ]] || fail 'refusing an incomplete/unowned existing workflow'
   owner=$(plist_string "$TARGET/Contents/Info.plist" CFBundleIdentifier) || :
   if [[ "$owner" == "$IDENTIFIER" ]]; then return; fi
   [[ -z "$owner" ]] || fail 'the existing workflow has a different bundle identifier'
-  # Strictly recognize the original unmarked template; do not replace a
+  # Strictly recognize the original unmarked legacy template; do not replace a
   # custom workflow just because its directory has our service's name.
+  [[ -f "$TARGET/Contents/document.wfdesc" ]] || fail 'refusing to replace an unowned workflow'
   name=$(plist_string "$TARGET/Contents/document.wfdesc" AMName) || :
   action=$(plist_string "$TARGET/Contents/document.wfdesc" AMActions.0.Action) || :
   menu=$(plist_string "$TARGET/Contents/Info.plist" NSServices.0.NSMenuItem.default) || :
@@ -105,7 +107,7 @@ refresh_services() {
   fi
 }
 if (( UNINSTALL == 1 )); then
-  rm -f -- "$TARGET/Contents/document.wfdesc" "$TARGET/Contents/Info.plist"
+  rm -f -- "$TARGET/Contents/document.wflow" "$TARGET/Contents/document.wfdesc" "$TARGET/Contents/Info.plist"
   rmdir -- "$TARGET/Contents" 2>/dev/null || :
   rmdir -- "$TARGET" 2>/dev/null || :
   refresh_services
@@ -115,7 +117,7 @@ fi
 if [[ ! -x "$CLI_PATH" ]]; then
   printf 'warning: CLI not found at %s; install the app or rerun with its CLI path.\n' "$CLI_PATH" >&2
 fi
-for file in Info.plist document.wfdesc; do
+for file in Info.plist document.wflow; do
   [[ -f "$HERE/$WORKFLOW_NAME.workflow/Contents/$file" ]] || fail "the package is incomplete: $file is missing"
 done
 mkdir -p -- "$SERVICES_DIR"
@@ -123,14 +125,14 @@ assert_plain_path "$SERVICES_DIR"
 STAGE=$(mktemp -d "$SERVICES_DIR/.pdf-compressor-workflow.XXXXXX")
 cleanup() {
   if [[ -n "$STAGE" ]]; then
-    rm -f -- "$STAGE/Contents/Info.plist" "$STAGE/Contents/document.wfdesc"
+    rm -f -- "$STAGE/Contents/Info.plist" "$STAGE/Contents/document.wflow"
     rmdir -- "$STAGE/Contents" 2>/dev/null || :
     rmdir -- "$STAGE" 2>/dev/null || :
   fi
 }
 trap cleanup EXIT
 mkdir -- "$STAGE/Contents"
-for file in Info.plist document.wfdesc; do
+for file in Info.plist document.wflow; do
   install -m644 "$HERE/$WORKFLOW_NAME.workflow/Contents/$file" "$STAGE/Contents/$file"
 done
 
@@ -143,13 +145,15 @@ printf -v assignment 'CLI=%q' "$CLI_PATH"
 shell_source=$(printf '%s\n' "$assignment" 'if [ ! -x "$CLI" ]; then' \
   "  osascript -e 'display notification \"pdf-compressor-cli not found\" with title \"PDF Compressor\"'" \
   '  exit 1' 'fi' '"$CLI" quick --no-notify "$@"')
-"$PLUTIL" -replace AMActions.0.AMActionParameters.source -string "$shell_source" "$STAGE/Contents/document.wfdesc"
-"$PLUTIL" -lint "$STAGE/Contents/Info.plist" "$STAGE/Contents/document.wfdesc" >/dev/null
+"$PLUTIL" -replace actions.0.action.ActionParameters.COMMAND_STRING -string "$shell_source" "$STAGE/Contents/document.wflow"
+"$PLUTIL" -lint "$STAGE/Contents/Info.plist" "$STAGE/Contents/document.wflow" >/dev/null
 mkdir -p -- "$TARGET/Contents"
 assert_plain_path "$TARGET/Contents"
-for file in Info.plist document.wfdesc; do
+for file in Info.plist document.wflow; do
   install -m644 "$STAGE/Contents/$file" "$TARGET/Contents/$file"
 done
+# Remove obsolete pre-fix legacy descriptor when upgrading an owned install.
+rm -f -- "$TARGET/Contents/document.wfdesc"
 refresh_services
 printf 'Installed: %s\n' "$TARGET"
 printf 'Finder right-click -> Quick Actions -> %s\n' "$WORKFLOW_NAME"
