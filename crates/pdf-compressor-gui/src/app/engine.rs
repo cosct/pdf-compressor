@@ -21,9 +21,8 @@ pub fn analyze(
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<AnalysisResponse, AppError> {
-    let path = path.to_string_lossy();
     let engine_settings = settings.to_engine(false);
-    analyze_pdf_with_progress(&path, password, Some(&engine_settings), cancel, |update| {
+    analyze_pdf_with_progress(path, password, Some(&engine_settings), cancel, |update| {
         on_progress(update)
     })
 }
@@ -36,17 +35,16 @@ pub fn compress(
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<CompressionResponse, AppError> {
-    let path = path.to_string_lossy().into_owned();
     let engine_settings = settings.to_engine(scanned);
     match settings.target_size_bytes() {
         Some(target_bytes) => compress_pdf_to_target_size(
-            &path,
+            path,
             password,
             target_bytes,
             engine_settings,
             cancel,
             &mut on_progress,
         ),
-        None => compress_pdf_with_progress(&path, password, engine_settings, cancel, on_progress),
+        None => compress_pdf_with_progress(path, password, engine_settings, cancel, on_progress),
     }
 }

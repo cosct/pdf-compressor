@@ -54,6 +54,7 @@ pub struct AppView {
     compression_targets: VecDeque<JobId>,
     compression_workers: usize,
     compression_limit: usize,
+    active_workers: Vec<Receiver<()>>,
     preferences: Preferences,
     settings_open: bool,
     advanced_open: bool,
@@ -74,6 +75,11 @@ pub struct AppView {
     percent_slider: Entity<SliderState>,
     quality_invalid: bool,
     percent_invalid: bool,
+    editing_quality: bool,
+    editing_percent: bool,
+    quality_draft_dirty: bool,
+    percent_draft_dirty: bool,
+    syncing_inputs: bool,
     preset_saving: bool,
     presets_load_failed: bool,
     control_focus: HashMap<&'static str, FocusHandle>,
@@ -218,6 +224,7 @@ impl AppView {
             compression_targets: VecDeque::new(),
             compression_workers: 0,
             compression_limit: 0,
+            active_workers: Vec::new(),
             preferences,
             settings_open: false,
             advanced_open: true,
@@ -238,6 +245,11 @@ impl AppView {
             percent_slider,
             quality_invalid: false,
             percent_invalid: false,
+            editing_quality: false,
+            editing_percent: false,
+            quality_draft_dirty: false,
+            percent_draft_dirty: false,
+            syncing_inputs: false,
             preset_saving: false,
             presets_load_failed,
             control_focus: HashMap::new(),
@@ -290,18 +302,41 @@ impl AppView {
                     &input,
                     window,
                     move |view: &mut Self, _, event, window, cx| match event {
+                        InputEvent::Focus => match field {
+                            "quality" => view.editing_quality = true,
+                            "size-percent" => view.editing_percent = true,
+                            _ => unreachable!(),
+                        },
                         InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            match field {
+                                "quality" => {
+                                    view.editing_quality = false;
+                                    view.quality_draft_dirty = false;
+                                }
+                                "size-percent" => {
+                                    view.editing_percent = false;
+                                    view.percent_draft_dirty = false;
+                                }
+                                _ => unreachable!(),
+                            }
                             view.apply_number_input(field, window, cx);
                         }
                         InputEvent::Change => {
-                            match field {
-                                "quality" => view.quality_invalid = false,
-                                "size-percent" => view.percent_invalid = false,
-                                _ => unreachable!(),
+                            if !view.syncing_inputs {
+                                match field {
+                                    "quality" => {
+                                        view.quality_invalid = false;
+                                        view.quality_draft_dirty = true;
+                                    }
+                                    "size-percent" => {
+                                        view.percent_invalid = false;
+                                        view.percent_draft_dirty = true;
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
                         }
-                        InputEvent::Focus => {}
                     },
                 )
                 .detach();
@@ -314,8 +349,10 @@ impl AppView {
                         view.commit_target_size(window, cx);
                     }
                     InputEvent::Change => {
-                        view.target_invalid = false;
-                        cx.notify();
+                        if !view.syncing_inputs {
+                            view.target_invalid = false;
+                            cx.notify();
+                        }
                     }
                     InputEvent::Focus => {}
                 },
@@ -333,7 +370,14 @@ impl AppView {
                         let original_count = entries.len();
                         let existing = entries
                             .into_iter()
-                            .filter(|entry| PathBuf::from(&entry.source_path).exists())
+                            .filter(|entry| match std::fs::metadata(&entry.source_path) {
+                                Ok(_) => true,
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                                // Only prune entries proven missing (NotFound);
+                                // keep EACCES / EIO / unmounted paths so
+                                // autosave does not permanently drop settings.
+                                Err(_) => true,
+                            })
                             .collect::<Vec<_>>();
                         (original_count, existing)
                     })
@@ -395,15 +439,19 @@ impl AppView {
 
     fn sync_number_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let settings = self.selected_settings();
+        self.syncing_inputs = true;
         self.quality_input.update(cx, |input, cx| {
             input.set_value(settings.image_quality.to_string(), window, cx);
         });
         self.percent_input.update(cx, |input, cx| {
             input.set_value(settings.max_image_size_percent.to_string(), window, cx);
         });
+        self.syncing_inputs = false;
         self.sync_number_sliders(window, cx);
         self.quality_invalid = false;
         self.percent_invalid = false;
+        self.quality_draft_dirty = false;
+        self.percent_draft_dirty = false;
     }
 
     fn sync_selected_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -420,11 +468,59 @@ impl AppView {
             })
             .map(|value| value.to_string())
             .unwrap_or_default();
+        self.syncing_inputs = true;
         self.output_dir_input
             .update(cx, |input, cx| input.set_value(output_dir, window, cx));
         self.target_size_input
             .update(cx, |input, cx| input.set_value(target_size, window, cx));
+        self.syncing_inputs = false;
         self.sync_number_inputs(window, cx);
+    }
+
+    /// Sync recommended quality/percent after background analysis finishes
+    /// without clobbering in-progress draft edits or target-size/output-dir
+    /// inputs (analysis never alters target size or output directory).
+    fn sync_analysis_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let settings = self.selected_settings();
+        let sync_quality =
+            !self.editing_quality && !self.quality_draft_dirty && !self.quality_invalid;
+        let sync_percent =
+            !self.editing_percent && !self.percent_draft_dirty && !self.percent_invalid;
+        self.syncing_inputs = true;
+        if sync_quality {
+            self.quality_input.update(cx, |input, cx| {
+                input.set_value(settings.image_quality.to_string(), window, cx);
+            });
+            let value = f32::from(settings.image_quality);
+            if self.quality_slider.read(cx).value() != SliderValue::Single(value) {
+                self.quality_slider
+                    .update(cx, |slider, cx| slider.set_value(value, window, cx));
+            }
+        }
+        if sync_percent {
+            self.percent_input.update(cx, |input, cx| {
+                input.set_value(settings.max_image_size_percent.to_string(), window, cx);
+            });
+            let value = f32::from(settings.max_image_size_percent);
+            if self.percent_slider.read(cx).value() != SliderValue::Single(value) {
+                self.percent_slider
+                    .update(cx, |slider, cx| slider.set_value(value, window, cx));
+            }
+        }
+        self.syncing_inputs = false;
+    }
+
+    fn defer_sync_analysis_inputs(&self, cx: &mut Context<'_, Self>) {
+        let window_handle = self.input_window;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.sync_analysis_inputs(window, cx);
+                    cx.notify();
+                });
+            });
+        });
     }
 
     fn defer_sync_selected_inputs(&self, cx: &mut Context<'_, Self>) {
@@ -652,6 +748,18 @@ impl AppView {
         .detach();
     }
 
+    /// Cancel all in-flight analysis/compression workers and return handles
+    /// that resolve once each blocking worker thread exits (after dropping its
+    /// `OutputClaimGuard` / temporary files).
+    pub(crate) fn begin_shutdown(&mut self) -> Vec<Receiver<()>> {
+        self.scheduler.begin_cancel();
+        self.compression_targets.clear();
+        self.active_workers
+            .drain(..)
+            .filter(|rx| !rx.is_closed())
+            .collect()
+    }
+
     /// Called while a strong view is still held by the runtime's quit observer,
     /// including LastWindowClosed. No detached write is left behind at exit.
     pub(crate) fn flush_on_exit(&mut self) -> Result<(), pdf_core::AppError> {
@@ -780,6 +888,9 @@ impl AppView {
             self.scheduler.register_token(id, cancel.clone());
             let (tx, rx) = async_channel::unbounded::<ProgressUpdate>();
             self.start_progress_pump(id, token, path.clone(), rx, cx);
+            let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+            self.active_workers.retain(|rx| !rx.is_closed());
+            self.active_workers.push(done_rx);
 
             cx.spawn(async move |this, cx| {
                 let path_for_worker = path.clone();
@@ -787,6 +898,7 @@ impl AppView {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
+                        let _done = done_tx;
                         engine::analyze(
                             &path_for_worker,
                             password.as_deref(),
@@ -799,6 +911,7 @@ impl AppView {
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
+                    this.active_workers.retain(|rx| !rx.is_closed());
                     this.scheduler.unregister_token(id, &cancel);
                     this.scheduler.finish_analysis(id);
                     this.analysis_workers = this.analysis_workers.saturating_sub(1);
@@ -816,7 +929,7 @@ impl AppView {
                                 if this.queue.finish_analysis(id, token, &path, analysis)
                                     && this.queue.selected == Some(id)
                                 {
-                                    this.defer_sync_selected_inputs(cx);
+                                    this.defer_sync_analysis_inputs(cx);
                                 }
                             }
                             Err(error) => {
@@ -1640,12 +1753,16 @@ impl AppView {
             self.compression_workers += 1;
             let (tx, rx) = async_channel::unbounded::<ProgressUpdate>();
             self.start_progress_pump(id, token, path.clone(), rx, cx);
+            let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+            self.active_workers.retain(|rx| !rx.is_closed());
+            self.active_workers.push(done_rx);
             cx.spawn(async move |this, cx| {
                 let worker_path = path.clone();
                 let cancel_flag = cancel.flag();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
+                        let _done = done_tx;
                         engine::compress(
                             &worker_path,
                             password.as_deref(),
@@ -1659,6 +1776,7 @@ impl AppView {
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
+                    this.active_workers.retain(|rx| !rx.is_closed());
                     this.scheduler.unregister_token(id, &cancel);
                     this.compression_workers = this.compression_workers.saturating_sub(1);
                     if this.scheduler.cancellation_in_flight() {

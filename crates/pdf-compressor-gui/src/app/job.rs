@@ -142,7 +142,10 @@ impl Job {
         source_path: &std::path::Path,
         update: ProgressUpdate,
     ) {
-        if self.run_token != token || self.source_path != source_path {
+        if self.run_token != token
+            || self.source_path != source_path
+            || !matches!(self.status, JobStatus::Analyzing | JobStatus::Compressing)
+        {
             return;
         }
         let percent = if update.percent.is_finite() {
@@ -172,6 +175,9 @@ impl Job {
         if self.run_token != token || self.source_path != source_path {
             return false;
         }
+        // Close this run's token immediately so late progress updates from the
+        // async progress pump can never revert Ready back to Analyzing.
+        self.run_token = self.run_token.wrapping_add(1).max(1);
         self.analysis = Some(analysis);
         self.recommended_settings = recommended;
         if self.settings_restored || self.settings_edited {
@@ -200,6 +206,7 @@ impl Job {
         if self.run_token != token || self.source_path != source_path {
             return false;
         }
+        self.run_token = self.run_token.wrapping_add(1).max(1);
         self.error = Some(error);
         self.progress = JobProgress {
             phase: ProgressPhase::Error,
@@ -218,6 +225,7 @@ impl Job {
         if self.run_token != token || self.source_path != source_path {
             return false;
         }
+        self.run_token = self.run_token.wrapping_add(1).max(1);
         self.result = Some(result);
         self.progress = JobProgress {
             phase: ProgressPhase::Done,
@@ -229,6 +237,7 @@ impl Job {
     }
 
     pub fn cancel_settled(&mut self) {
+        self.run_token = self.run_token.wrapping_add(1).max(1);
         self.error = None;
         self.result = None;
         self.progress = JobProgress::default();
@@ -237,5 +246,53 @@ impl Job {
         } else {
             JobStatus::Selected
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn terminal_transitions_close_run_token_against_late_progress() {
+        let path = PathBuf::from("/tmp/doc.pdf");
+        let mut job = Job::new(JobId(1), path.clone(), Settings::default());
+
+        let token = job.begin_compression();
+        assert!(job.fail(
+            token,
+            &path,
+            pdf_core::AppErrorPayload::from(pdf_core::AppError::Config("boom".into())),
+        ));
+        assert_eq!(job.status, JobStatus::Error);
+        // A late progress update from the completed run must not resurrect Compressing.
+        job.apply_progress(token, &path, ProgressUpdate::new("compressing", 80.0));
+        assert_eq!(job.status, JobStatus::Error);
+
+        let token2 = job.begin_compression();
+        assert!(job.finish_compression(
+            token2,
+            &path,
+            CompressionResponse {
+                output_path: "/tmp/out.pdf".into(),
+                original_size_bytes: 100.0,
+                compressed_size_bytes: 50.0,
+                saved_bytes: 50.0,
+                savings_percent: 50.0,
+                elapsed_ms: 1,
+                images_recompressed: 0,
+                images_skipped: 0,
+                images_deduplicated: 0,
+                streams_compressed: 0,
+                metadata_removed: false,
+                output_was_smaller: true,
+                notices: Vec::new(),
+            },
+        ));
+        assert_eq!(job.status, JobStatus::Success);
+        job.apply_progress(token2, &path, ProgressUpdate::new("writing", 92.0));
+        assert_eq!(job.status, JobStatus::Success);
+        assert_eq!(job.progress.percent, 100.0);
     }
 }

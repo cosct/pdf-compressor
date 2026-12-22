@@ -71,7 +71,9 @@ pub(crate) fn dispatch_paths(
 }
 
 /// Retain a strong AppView until shutdown: LastWindowClosed must still flush
-/// after the root entity disappears. This is not a weak-only background app.
+/// after the root entity disappears, AND cancel + await any in-flight
+/// compression/analysis workers so `OutputClaimGuard` / temp files are cleaned
+/// up before process exit.
 pub(crate) fn install_exit_flush(
     view: &Entity<AppView>,
     receiver: &Receiver<Vec<PathBuf>>,
@@ -81,16 +83,21 @@ pub(crate) fn install_exit_flush(
     let receiver = receiver.clone();
     cx.on_app_quit(move |cx| {
         receiver.close();
-        let result = view.update(cx, |view, _| {
+        let (result, worker_handles) = view.update(cx, |view, _| {
+            let handles = view.begin_shutdown();
             while let Ok(paths) = receiver.try_recv() {
                 view.buffer_external_paths(paths);
             }
-            view.flush_on_exit()
+            (view.flush_on_exit(), handles)
         });
         if let Err(error) = result {
             eprintln!("failed to flush GUI state at exit: {error}");
         }
-        async {}
+        async move {
+            for done in worker_handles {
+                let _ = done.recv().await;
+            }
+        }
     })
     .detach();
 }

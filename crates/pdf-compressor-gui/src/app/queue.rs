@@ -79,11 +79,23 @@ impl Queue {
             .collect();
         let mut added = Vec::new();
         for path in paths {
-            let text = path.to_string_lossy().trim().to_owned();
-            if text.is_empty() {
-                continue;
-            }
-            let path = PathBuf::from(text);
+            // Preserve raw OS bytes for non-UTF-8 paths instead of mangling
+            // them through `to_string_lossy()`; only trim valid UTF-8 strings.
+            let path = match path.to_str() {
+                Some(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    PathBuf::from(trimmed)
+                }
+                None => {
+                    if path.as_os_str().is_empty() {
+                        continue;
+                    }
+                    path
+                }
+            };
             if !existing.insert(path.clone()) {
                 continue;
             }
@@ -384,6 +396,20 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert_eq!(queue.jobs.len(), 2);
         assert_eq!(queue.selected, Some(ids[0]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_paths_preserves_non_unicode_unix_paths_losslessly() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = PathBuf::from(OsString::from_vec(b"/tmp/doc-\xFF-nonutf8.pdf".to_vec()));
+        let mut queue = Queue::new();
+        let (mutation, ids) = queue.add_paths([raw.clone()], &[]);
+        assert_eq!(mutation, QueueMutation::Changed);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(queue.find(ids[0]).unwrap().source_path, raw);
     }
 
     #[test]
