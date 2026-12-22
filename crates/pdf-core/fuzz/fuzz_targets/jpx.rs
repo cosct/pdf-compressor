@@ -90,7 +90,7 @@ fuzz_target!(|data: &[u8]| {
 
     let settings = CompressionSettings::from_sources(None, CompressionSettingsOverrides::default());
     let _ = compress_pdf_with_progress(
-        &path.to_string_lossy(),
+        &path,
         None,
         settings,
         Arc::new(AtomicBool::new(false)),

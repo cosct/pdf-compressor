@@ -104,6 +104,7 @@ dependencies {
 // or ABIs fail the build, including when invoked via generic assemble/build.
 abstract class RustJniTask : DefaultTask() {
     @get:Input abstract val releaseBuild: Property<Boolean>
+    @get:Input abstract val expectedAbis: ListProperty<String>
     @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
 
     @TaskAction fun buildLibraries() {
@@ -117,7 +118,7 @@ abstract class RustJniTask : DefaultTask() {
                 add(outputDirectory.get().asFile.absolutePath)
             })
         }
-        supportedAbis.forEach { abi ->
+        expectedAbis.get().forEach { abi ->
             check(outputDirectory.file("$abi/libpdf_core_ffi.so").get().asFile.length() > 0) {
                 "Missing native engine for $abi"
             }
@@ -164,6 +165,7 @@ androidComponents.onVariants { variant ->
     val capName = variant.name.replaceFirstChar { it.uppercase() }
     val rust = tasks.register<RustJniTask>("buildRust$capName") {
         releaseBuild.set(variant.buildType == "release")
+        expectedAbis.set(supportedAbis)
         outputDirectory.set(layout.buildDirectory.dir("generated/rust/${variant.name}"))
         // Always let cargo validate its own dependency graph/toolchain.
         outputs.upToDateWhen { false }
