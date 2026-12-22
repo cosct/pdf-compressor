@@ -582,30 +582,68 @@ pub(super) fn optimize_image_stream(
     }
 
     // --- /Decode normalization context ---
-    // A /Decode array reinterprets samples before rendering; the rewrite
-    // must either fold the mapping into the decoded samples (identity /
-    // inversion per channel — CMYK before its conversion, gray/RGB after
-    // decode) or keep the image untouched. Anything else stays skipped.
-    let channel_decodes = match super::colorspace::stream_channel_decodes(stream) {
-        Ok(decodes) => decodes,
-        Err(reason) => {
-            return Ok(ImageOptimization::Skipped {
-                reason: format!("image carries a /Decode array {reason}"),
-            });
-        }
-    };
-    let (cmyk_decodes, plane_decodes) = match channel_decodes {
-        None => (None, None),
-        Some(decodes) => {
-            if declares_cmyk(stream, color_space) {
-                if decodes.len() != 4 {
-                    return Ok(ImageOptimization::Skipped {
-                        reason: "/Decode does not cover the four CMYK components".into(),
-                    });
+    // A /Decode array reinterprets samples before rendering.
+    // For Indexed images (ISO 32000-1 §8.9.5.2), /Decode maps sample integers
+    // to palette indices ([0, 2^bpc - 1] by default), NOT post-expansion color
+    // channels — applying color-channel inversion after palette lookup would
+    // corrupt colors. Only the exact default identity range is allowed; any
+    // non-default Indexed /Decode keeps the image untouched.
+    // For non-Indexed images, the rewrite folds identity / inversion per
+    // channel (CMYK before its conversion, gray/RGB after decode) or skips.
+    let (cmyk_decodes, plane_decodes) = if matches!(
+        color_space.map(|info| &info.decode),
+        Some(DecodeColorSpace::Indexed { .. })
+    ) {
+        if let Ok(entry) = stream.dict.get(b"Decode") {
+            let bpc = optional_integer(stream, b"BitsPerComponent").unwrap_or(8);
+            let default_max = match bpc {
+                4 => Some(15.0_f64),
+                8 => Some(255.0_f64),
+                _ => None,
+            };
+            let is_default_indexed = default_max.is_some_and(|max_idx| {
+                let Object::Array(items) = entry else {
+                    return false;
+                };
+                if items.len() != 2 {
+                    return false;
                 }
-                (Some(decodes), None)
-            } else {
-                (None, Some(decodes))
+                let as_num = |obj: &Object| match obj {
+                    Object::Integer(v) => Some(*v as f64),
+                    Object::Real(v) => Some(f64::from(*v)),
+                    _ => None,
+                };
+                matches!((as_num(&items[0]), as_num(&items[1])), (Some(0.0), Some(hi)) if hi == max_idx)
+            });
+            if !is_default_indexed {
+                return Ok(ImageOptimization::Skipped {
+                    reason: "Indexed image carries a non-default /Decode index mapping".into(),
+                });
+            }
+        }
+        (None, None)
+    } else {
+        let channel_decodes = match super::colorspace::stream_channel_decodes(stream) {
+            Ok(decodes) => decodes,
+            Err(reason) => {
+                return Ok(ImageOptimization::Skipped {
+                    reason: format!("image carries a /Decode array {reason}"),
+                });
+            }
+        };
+        match channel_decodes {
+            None => (None, None),
+            Some(decodes) => {
+                if declares_cmyk(stream, color_space) {
+                    if decodes.len() != 4 {
+                        return Ok(ImageOptimization::Skipped {
+                            reason: "/Decode does not cover the four CMYK components".into(),
+                        });
+                    }
+                    (Some(decodes), None)
+                } else {
+                    (None, Some(decodes))
+                }
             }
         }
     };
@@ -824,6 +862,11 @@ pub(super) fn optimize_image_stream(
         .filter(|(_, channels)| *channels == plane_channels);
 
     let mut rebuilt = Stream::new(stream.dict.clone(), encoded);
+    // Samples reached the plane through their /Decode mapping already (see
+    // `apply_channel_decodes` / the CMYK decode path); strip any inherited
+    // /Decode unconditionally for BOTH G4 and JPEG outputs so renderers never
+    // apply the original mapping a second time.
+    rebuilt.dict.remove(b"Decode");
     if bilevel_g4 {
         rebuilt
             .dict
@@ -849,10 +892,6 @@ pub(super) fn optimize_image_stream(
             .dict
             .set("Filter", Object::Name(b"DCTDecode".to_vec()));
         rebuilt.dict.remove(b"DecodeParms");
-        // Samples reached the plane through their /Decode mapping already
-        // (see `apply_channel_decodes` / the CMYK decode path); an inherited
-        // array would re-map the normalized — and differently sized — plane.
-        rebuilt.dict.remove(b"Decode");
         rebuilt.dict.set("BitsPerComponent", Object::Integer(8));
         match restored_color_space {
             Some((object, _)) => rebuilt.dict.set("ColorSpace", object.clone()),
@@ -1009,6 +1048,13 @@ fn decode_smask_gray(smask: &Stream) -> Option<image::GrayImage> {
     if let Ok(Object::Name(filter)) = smask.dict.get(b"Filter") {
         match filter.as_slice() {
             b"DCTDecode" => {
+                // Pre-decode SOF header gate: verify the real codestream
+                // dimensions match the budgeted dictionary grid before
+                // allocating inside the JPEG decoder.
+                let (sof_w, sof_h) = jpeg_dimensions_from_header(&smask.content)?;
+                if sof_w != width || sof_h != height {
+                    return None;
+                }
                 // Same decoder the main JPEG path uses; a gray JPEG comes
                 // back as Luma8, an exotic color mask folds to luminance
                 // like renderers do.
@@ -1464,18 +1510,18 @@ fn decode_jpeg_stream(
     // Trust-chain gate, mirroring the JPX/JBIG2 consistency checks: the
     // worker-pool memory budget schedules on the dictionary's /Width//Height
     // while the JPEG decoders allocate from the codestream's own SOF header.
-    // A mismatch lets a tiny-looking task balloon at decode time — and the
-    // rebuilt stream would silently change the rendered geometry. Reject the
-    // combination before any decoder runs.
-    let dict_dims = declared_image_dims(stream);
-    if let (Some((dict_w, dict_h)), Some((sof_w, sof_h))) = (dict_dims, sof_dims) {
+    // Never fall back to dictionary dimensions when SOF is absent or
+    // unparseable — require a valid SOF header within budget before any
+    // decoder runs.
+    let (sof_w, sof_h) = sof_dims
+        .or_else(|| jpeg_dimensions_from_header(&stream.content))
+        .ok_or_else(|| "JPEG codestream is missing a valid SOF header".to_string())?;
+    if super::image_dims_within_budget(i64::from(sof_w), i64::from(sof_h)).is_none() {
+        return Err("JPEG dimensions exceed the decode budget".into());
+    }
+    if let Some((dict_w, dict_h)) = declared_image_dims(stream) {
         if (dict_w, dict_h) != (sof_w, sof_h) {
             return Err("JPEG codestream dimensions do not match the stream dictionary".into());
-        }
-    }
-    if let Some((width, height)) = sof_dims.or(dict_dims) {
-        if u64::from(width) * u64::from(height) > super::MAX_DECODE_PIXELS {
-            return Err("JPEG dimensions exceed the decode budget".into());
         }
     }
 
@@ -2048,30 +2094,62 @@ fn optional_dict_integer(dict: &Dictionary, key: &[u8]) -> Option<i64> {
 }
 
 /// Read JPEG dimensions from the SOF marker without decoding the full image.
-/// Scans only the first 64 KB of the stream. Returns `(width, height)`.
+/// Walks marker segments across the entire header (jumping past arbitrary-size
+/// APP/EXIF/ICC/COM segments instead of stopping at 64 KiB) until SOF, SOS, or
+/// EOI. Returns `(width, height)`.
 fn jpeg_dimensions_from_header(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return None;
     }
 
-    let mut pos = 2;
-    let scan_limit = data.len().min(65536);
+    let mut pos = 2usize;
+    let mut markers_seen = 0usize;
 
-    while pos + 4 < scan_limit {
+    while pos + 1 < data.len() {
+        // Skip non-marker bytes or 0xFF fill padding before a marker code.
         if data[pos] != 0xFF {
             pos += 1;
             continue;
         }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return None;
+        }
 
-        let marker = data[pos + 1];
+        let marker = data[pos];
+        pos += 1;
+        markers_seen += 1;
+        if markers_seen > 65_536 {
+            return None;
+        }
 
-        // SOF markers: C0–CF except C4 (DHT) and CC (DAC).
-        let is_sof = matches!(marker, 0xC0..=0xCF) && marker != 0xC4 && marker != 0xCC;
+        // Byte-stuffed 0x00 or standalone markers (TEM, RST0..7, SOI).
+        if marker == 0x00 || marker == 0x01 || matches!(marker, 0xD0..=0xD8) {
+            continue;
+        }
+        // Start of Scan (0xDA) or End of Image (0xD9) without seeing SOF.
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
 
+        // Marker segment with a 2-byte big-endian length (includes the 2 length bytes).
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let segment_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if segment_len < 2 || pos + segment_len > data.len() {
+            return None;
+        }
+
+        // SOF markers: C0–CF except C4 (DHT), C8 (JPG), and CC (DAC).
+        let is_sof =
+            matches!(marker, 0xC0..=0xCF) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
         if is_sof {
-            if pos + 9 < data.len() {
-                let height = u16::from_be_bytes([data[pos + 5], data[pos + 6]]) as u32;
-                let width = u16::from_be_bytes([data[pos + 7], data[pos + 8]]) as u32;
+            if segment_len >= 8 {
+                let height = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as u32;
+                let width = u16::from_be_bytes([data[pos + 5], data[pos + 6]]) as u32;
                 if width > 0 && height > 0 {
                     return Some((width, height));
                 }
@@ -2079,13 +2157,7 @@ fn jpeg_dimensions_from_header(data: &[u8]) -> Option<(u32, u32)> {
             return None;
         }
 
-        // Skip past this marker segment.
-        if pos + 3 < data.len() {
-            let segment_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
-            pos += 2 + segment_len;
-        } else {
-            break;
-        }
+        pos += segment_len;
     }
 
     None
@@ -2390,6 +2462,38 @@ mod tests {
         );
         let sof_dims = jpeg_dimensions_from_header(&stream.content);
         let error = decode_jpeg_stream(&stream, None, None, sof_dims).expect_err("over budget");
+        assert!(error.contains("budget"));
+    }
+
+    #[test]
+    fn jpeg_header_reader_scans_past_large_app_metadata_beyond_64kib() {
+        // Two 40 KiB APP2 segments (> 80 KiB total before SOF0) must not hide
+        // the real SOF dimensions or fall back to dictionary dimensions.
+        let mut jpeg = vec![0xFF, 0xD8];
+        for _ in 0..2 {
+            jpeg.extend_from_slice(&[0xFF, 0xE2]);
+            let payload_len = 40_000usize;
+            jpeg.extend_from_slice(&((payload_len + 2) as u16).to_be_bytes());
+            jpeg.resize(jpeg.len() + payload_len, 0x00);
+        }
+        // SOF0 declaring 20000×20000 (over budget).
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        jpeg.extend_from_slice(&20_000u16.to_be_bytes());
+        jpeg.extend_from_slice(&20_000u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        assert_eq!(jpeg_dimensions_from_header(&jpeg), Some((20_000, 20_000)));
+
+        let stream = Stream::new(
+            dictionary! {
+                "Width" => 100,
+                "Height" => 100,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            jpeg,
+        );
+        let error = decode_jpeg_stream(&stream, None, None, None).expect_err("over budget");
         assert!(error.contains("budget"));
     }
 

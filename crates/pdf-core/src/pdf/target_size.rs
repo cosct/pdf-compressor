@@ -83,8 +83,8 @@ const MIN_SEARCH_EDGE: u16 = 400;
 /// Search rounds apply per-image quality allocation by content detail —
 /// the probe estimate and the materialized bytes stay byte-identical.
 /// 密码与加密语义同 `compress_pdf_with_progress`。
-pub fn compress_pdf_to_target_size<F>(
-    path: &str,
+pub fn compress_pdf_to_target_size<P, F>(
+    path: P,
     password: Option<&str>,
     target_bytes: u64,
     settings: CompressionSettings,
@@ -92,6 +92,7 @@ pub fn compress_pdf_to_target_size<F>(
     report_progress: &mut F,
 ) -> Result<CompressionResponse, AppError>
 where
+    P: AsRef<Path>,
     F: FnMut(ProgressUpdate),
 {
     if target_bytes == 0 {
@@ -101,11 +102,13 @@ where
     }
 
     let started_at = Instant::now();
-    ensure_not_cancelled(&cancel_flag, path)?;
+    let path_ref = path.as_ref();
+    let task_id = path_ref.to_string_lossy();
+    ensure_not_cancelled(&cancel_flag, &task_id)?;
     report_progress(ProgressUpdate::new("compressing", 5.0));
 
     // --- Validate input & read file metadata ---
-    let input_path = super::validate_input_path(path)?;
+    let input_path = super::validate_input_path(path_ref)?;
     let original_size_bytes = fs::metadata(&input_path)?.len();
     ensure_input_size_supported(original_size_bytes)?;
     // The final file lands next to the source with the regular naming.
@@ -125,7 +128,7 @@ where
         password,
         settings,
         &cancel_flag,
-        path,
+        &task_id,
         started_at,
         target_bytes,
         report_progress,
@@ -360,6 +363,7 @@ where
     let mut best: Option<SavedRound> = None;
     // Previous probe (params, estimate, fits) for quality-blind detection.
     let mut previous_probe: Option<(RoundParams, u64, bool)> = None;
+    let mut probe_floor_next = false;
     // Smallest estimated probe (with its already-compressed streams) — the
     // best-effort fallback when nothing fits, avoiding any final re-encode.
     let mut smallest_probe: Option<SavedRound> = None;
@@ -408,6 +412,7 @@ where
                     edge_state.best_fit = None;
                     edge_state.lowest_miss = Some((failed_q, verified));
                     previous_probe = Some((failed_params, verified, false));
+                    probe_floor_next = false;
                     continue;
                 }
                 break;
@@ -433,10 +438,14 @@ where
             lo = i32::from(MIN_SEARCH_QUALITY);
             hi = i32::from(MAX_SEARCH_QUALITY);
             edge_state = EdgeSearchState::default();
+            probe_floor_next = false;
         }
 
-        let params = RoundParams {
-            quality: choose_next_quality(
+        let quality = if probe_floor_next {
+            probe_floor_next = false;
+            lo as u8
+        } else {
+            choose_next_quality(
                 attempts,
                 lo,
                 hi,
@@ -445,9 +454,9 @@ where
                 edge,
                 &edge_state,
                 prev_edge,
-            ),
-            edge,
+            )
         };
+        let params = RoundParams { quality, edge };
         attempts += 1;
 
         let percent = (10.0 + 10.0 * attempts as f32).min(90.0);
@@ -537,15 +546,17 @@ where
         // Quality-blind round detection: a round whose encoded contribution
         // ignores quality (G4 products or skipped-only documents) yields
         // byte-identical estimates across qualities. Two consecutive misses at
-        // the same edge collapse immediately to trigger an edge shrink; two
-        // consecutive fits at the same edge finish the search right away.
-        let blind_miss =
+        // high qualities can also happen on an already-compact JPEG that only
+        // beats its original at low quality, so before collapsing the edge we
+        // always probe the quality floor (`lo`) at the current edge first.
+        let same_miss =
             previous_probe.is_some_and(|(previous, previous_estimate, previous_fits)| {
                 previous.edge == params.edge
                     && previous_estimate == estimated
                     && !previous_fits
                     && !fits
             });
+        let blind_miss = same_miss && i32::from(params.quality) <= lo;
         let blind_fit =
             previous_probe.is_some_and(|(previous, previous_estimate, previous_fits)| {
                 previous.edge == params.edge
@@ -558,6 +569,9 @@ where
         } else if blind_fit {
             (hi + 1, hi)
         } else {
+            if same_miss && i32::from(params.quality) > lo {
+                probe_floor_next = true;
+            }
             update_quality_range(lo, hi, i32::from(params.quality), fits)
         };
         lo = next_lo;

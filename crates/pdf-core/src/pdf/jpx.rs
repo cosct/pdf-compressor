@@ -51,11 +51,9 @@ pub(super) struct JpxInputShape {
 pub(super) fn jpx_input_shape(stream: &Stream) -> Option<JpxInputShape> {
     let width = optional_integer(stream, b"Width")?;
     let height = optional_integer(stream, b"Height")?;
-    // Never let hostile dimensions reach the decoded-plane allocation: a
-    // negative i64 would wrap to a huge value at the `as u32` cast.
-    if !(1..=65_535).contains(&width) || !(1..=65_535).contains(&height) {
-        return None;
-    }
+    // Enforce both per-edge bounds (1..=65535) and the shared pixel product
+    // cap (MAX_DECODE_PIXELS) before any codestream allocation runs.
+    let (width, height) = super::image_dims_within_budget(width, height)?;
     // JPXDecode defines no /DecodeParms in the PDF spec; a stream carrying
     // them is nonstandard enough to leave alone.
     if stream.dict.get(b"DecodeParms").is_ok() {
@@ -64,10 +62,158 @@ pub(super) fn jpx_input_shape(stream: &Stream) -> Option<JpxInputShape> {
     if stream.dict.get(b"Decode").is_ok() {
         return None;
     }
-    Some(JpxInputShape {
-        width: width as u32,
-        height: height as u32,
-    })
+    Some(JpxInputShape { width, height })
+}
+
+/// Read the authoritative `(width, height)` from a J2K codestream SIZ marker
+/// (or a JP2/JPX container's `jp2c` codestream box, cross-checked against
+/// `ihdr` when present) BEFORE handing bytes to OpenJPEG.
+///
+/// Prevents a small-dictionary stream from tricking OpenJPEG into allocating a
+/// multi-gigabyte decode buffer before post-decode dimension checks can run.
+pub(super) fn jpx_dimensions_from_header(data: &[u8]) -> Option<(u32, u32)> {
+    // Raw J2K codestream: starts with SOC (0xFF 0x4F).
+    if data.starts_with(&[0xFF, 0x4F]) {
+        return parse_j2k_siz_dimensions(data);
+    }
+
+    // JP2 / JPX box container: 12-byte JPEG 2000 Signature box.
+    const JP2_SIG: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ];
+    if !data.starts_with(&JP2_SIG) {
+        return None;
+    }
+
+    let mut pos = 0usize;
+    let mut ihdr_dims: Option<(u32, u32)> = None;
+    let mut codestream_dims: Option<(u32, u32)> = None;
+    let mut boxes_seen = 0usize;
+
+    while pos + 8 <= data.len() {
+        boxes_seen += 1;
+        if boxes_seen > 4096 {
+            return None;
+        }
+        let (box_type, payload, next_pos) = read_jp2_box(data, pos)?;
+        match &box_type {
+            b"jp2h" => {
+                // Walk child boxes of the JP2 Header superbox for `ihdr`.
+                let mut child_pos = 0usize;
+                let mut child_count = 0usize;
+                while child_pos + 8 <= payload.len() {
+                    child_count += 1;
+                    if child_count > 1024 {
+                        return None;
+                    }
+                    let (child_type, child_payload, child_next) = read_jp2_box(payload, child_pos)?;
+                    if &child_type == b"ihdr" {
+                        if child_payload.len() < 10 {
+                            return None;
+                        }
+                        let height = u32::from_be_bytes([
+                            child_payload[0],
+                            child_payload[1],
+                            child_payload[2],
+                            child_payload[3],
+                        ]);
+                        let width = u32::from_be_bytes([
+                            child_payload[4],
+                            child_payload[5],
+                            child_payload[6],
+                            child_payload[7],
+                        ]);
+                        let nc = u16::from_be_bytes([child_payload[8], child_payload[9]]);
+                        if width == 0 || height == 0 || nc == 0 || nc > 4 {
+                            return None;
+                        }
+                        ihdr_dims = Some((width, height));
+                    }
+                    child_pos = child_next;
+                }
+            }
+            b"jp2c" => {
+                let dims = parse_j2k_siz_dimensions(payload)?;
+                codestream_dims = Some(dims);
+                break;
+            }
+            _ => {}
+        }
+        pos = next_pos;
+    }
+
+    let (w, h) = codestream_dims?;
+    if let Some((ihdr_w, ihdr_h)) = ihdr_dims {
+        if (ihdr_w, ihdr_h) != (w, h) {
+            return None;
+        }
+    }
+    Some((w, h))
+}
+
+fn read_jp2_box(data: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
+    if pos + 8 > data.len() {
+        return None;
+    }
+    let lbox = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+    let tbox = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
+    let (header_len, total_len) = match lbox {
+        0 => (8usize, data.len() - pos),
+        1 => {
+            if pos + 16 > data.len() {
+                return None;
+            }
+            let xlbox = u64::from_be_bytes([
+                data[pos + 8],
+                data[pos + 9],
+                data[pos + 10],
+                data[pos + 11],
+                data[pos + 12],
+                data[pos + 13],
+                data[pos + 14],
+                data[pos + 15],
+            ]);
+            let len = usize::try_from(xlbox).ok()?;
+            if len < 16 {
+                return None;
+            }
+            (16usize, len)
+        }
+        n if n >= 8 => (8usize, n as usize),
+        _ => return None,
+    };
+    let end = pos.checked_add(total_len)?;
+    if end > data.len() {
+        return None;
+    }
+    Some((tbox, &data[pos + header_len..end], end))
+}
+
+/// Parse the SOC (0xFF4F) + SIZ (0xFF51) header of a raw J2K codestream.
+fn parse_j2k_siz_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    // SOC (2 bytes) + SIZ marker (2) + Lsiz (2) + Rsiz (2) + Xsiz (4) + Ysiz (4)
+    // + XOsiz (4) + YOsiz (4) + XTsiz (4) + YTsiz (4) + XTOsiz (4) + YTOsiz (4) + Csiz (2) = 42 bytes
+    if data.len() < 42 || data[0] != 0xFF || data[1] != 0x4F || data[2] != 0xFF || data[3] != 0x51 {
+        return None;
+    }
+    let lsiz = u16::from_be_bytes([data[4], data[5]]) as usize;
+    if lsiz < 38 || 4 + lsiz > data.len() {
+        return None;
+    }
+    let xsiz = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+    let ysiz = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+    let xosiz = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+    let yosiz = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    let csiz = u16::from_be_bytes([data[40], data[41]]);
+    if csiz == 0 || csiz > 4 {
+        return None;
+    }
+    let width = xsiz.checked_sub(xosiz)?;
+    let height = ysiz.checked_sub(yosiz)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
 }
 
 /// Decode a JPX image stream into an RGB or grayscale plane. The codestream
@@ -100,6 +246,22 @@ pub(super) fn decode_jpx_stream(
     let shape = jpx_input_shape(stream).ok_or_else(|| {
         AppError::PdfBuild("JPX stream does not use a supported decode shape".into())
     })?;
+    // Pre-decode header check: parse the authoritative codestream dimensions
+    // BEFORE invoking OpenJPEG so a mismatched or oversized codestream never
+    // allocates memory past our budget.
+    let (header_w, header_h) = jpx_dimensions_from_header(&stream.content).ok_or_else(|| {
+        AppError::PdfBuild("JPX stream header is missing valid SIZ dimensions".into())
+    })?;
+    if super::image_dims_within_budget(i64::from(header_w), i64::from(header_h)).is_none() {
+        return Err(AppError::PdfBuild(
+            "JPX codestream dimensions exceed the decode budget".into(),
+        ));
+    }
+    if header_w != shape.width || header_h != shape.height {
+        return Err(AppError::PdfBuild(
+            "JPX codestream dimensions do not match the stream dictionary".into(),
+        ));
+    }
     let image = jpeg2k::Image::from_bytes(&stream.content).map_err(|error| {
         AppError::PdfBuild(format!("failed to decode JPX image stream: {error:?}"))
     })?;
@@ -304,6 +466,10 @@ pub(super) fn decode_smask_jpx(
     if shape.width != width || shape.height != height {
         return None;
     }
+    let (header_w, header_h) = jpx_dimensions_from_header(&stream.content)?;
+    if header_w != width || header_h != height {
+        return None;
+    }
     let image = jpeg2k::Image::from_bytes(&stream.content).ok()?;
     if image.width() != width || image.height() != height {
         return None;
@@ -477,6 +643,34 @@ mod tests {
         assert!(jpx_input_shape(&with_decode).is_none());
         // The well-formed shape passes.
         assert!(jpx_input_shape(&jpx_stream(JPX_RGB_J2K, width, height)).is_some());
+    }
+
+    #[test]
+    fn shape_gate_rejects_pixel_product_over_budget_and_header_mismatch() {
+        // 65535×65535 passes per-edge caps but exceeds MAX_DECODE_PIXELS.
+        assert!(jpx_input_shape(&jpx_stream(JPX_RGB_J2K, 65_535, 65_535)).is_none());
+
+        // Header pre-check extracts real dimensions from both J2K and JP2.
+        assert_eq!(
+            jpx_dimensions_from_header(JPX_RGB_J2K),
+            Some((JPX_PLANE_WIDTH, JPX_PLANE_HEIGHT))
+        );
+        assert_eq!(
+            jpx_dimensions_from_header(JPX_RGB_JP2),
+            Some((JPX_PLANE_WIDTH, JPX_PLANE_HEIGHT))
+        );
+
+        // Forged SIZ header claiming 20000×20000 inside a 16×16 dict stream
+        // must fail at the pre-decode header budget check before OpenJPEG runs.
+        let mut forged_siz = vec![0u8; 45];
+        forged_siz[0..4].copy_from_slice(&[0xFF, 0x4F, 0xFF, 0x51]);
+        forged_siz[4..6].copy_from_slice(&41u16.to_be_bytes()); // Lsiz
+        forged_siz[8..12].copy_from_slice(&20_000u32.to_be_bytes()); // Xsiz
+        forged_siz[12..16].copy_from_slice(&20_000u32.to_be_bytes()); // Ysiz
+        forged_siz[40..42].copy_from_slice(&3u16.to_be_bytes()); // Csiz
+        let stream = jpx_stream(&forged_siz, 16, 16);
+        let err = decode_jpx_stream(&stream, true, None).expect_err("must reject oversized SIZ");
+        assert!(err.to_string().contains("budget"));
     }
 
     #[test]

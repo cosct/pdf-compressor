@@ -7,6 +7,7 @@ mod cff;
 mod cmyk;
 mod colorspace;
 mod compressor;
+mod content;
 mod encode;
 #[cfg(feature = "subset-fonts")]
 mod fonts;
@@ -37,7 +38,7 @@ use std::sync::{
     Arc,
 };
 
-use lopdf::{Document, Object, ObjectId, Stream};
+use lopdf::{Document, Object, Stream};
 
 use crate::error::AppError;
 
@@ -77,9 +78,10 @@ pub(crate) fn ensure_not_cancelled(
 }
 
 /// Validate a user-supplied path: must exist and have a `.pdf` extension.
+/// Accepts `&Path` losslessly so non-UTF-8 Unix filenames are never mangled.
 /// Shared by the analyzer and compressor entry points.
-pub(crate) fn validate_input_path(path: &str) -> Result<std::path::PathBuf, AppError> {
-    let candidate = std::path::PathBuf::from(path);
+pub(crate) fn validate_input_path(path: &std::path::Path) -> Result<std::path::PathBuf, AppError> {
+    let candidate = path.to_path_buf();
 
     if !candidate.exists() {
         return Err(AppError::MissingInput(candidate));
@@ -145,19 +147,6 @@ pub(crate) fn image_dims_within_budget(width: i64, height: i64) -> Option<(u32, 
         return None;
     }
     Some((width as u32, height as u32))
-}
-
-/// Bomb-safe twin of `Document::get_and_decode_page_content`: the page's
-/// concatenated content streams decode against `limit` before the operation
-/// parser runs. `None` (missing stream, over the limit, unparsable) means
-/// callers skip that page, matching the unbounded version's error handling.
-pub(crate) fn decoded_page_content_with_limit(
-    document: &Document,
-    page_id: ObjectId,
-    limit: usize,
-) -> Option<lopdf::content::Content> {
-    let bytes = document.get_page_content_with_limit(page_id, limit).ok()?;
-    lopdf::content::Content::decode(&bytes).ok()
 }
 
 /// Map a lopdf load result onto the engine's error taxonomy. lopdf fails the

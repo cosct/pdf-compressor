@@ -95,20 +95,21 @@ struct ImageStreamRecord {
 /// `password` unlocks open-password-encrypted files; see
 /// [`crate::pdf::compress_pdf_with_progress`] for the encrypted-input matrix.
 /// 分析 PDF：分类文档、估算可节省比例并推荐预设，不产生任何输出。
-pub fn analyze_pdf_with_progress<F>(
-    path: &str,
+pub fn analyze_pdf_with_progress<P, F>(
+    path: P,
     password: Option<&str>,
     settings: Option<&CompressionSettings>,
     cancel_flag: &Arc<AtomicBool>,
     mut report_progress: F,
 ) -> Result<AnalysisResponse, AppError>
 where
+    P: AsRef<std::path::Path>,
     F: FnMut(ProgressUpdate),
 {
     report_progress(ProgressUpdate::new("analyzing", 5.0));
     ensure_not_cancelled(cancel_flag, "analyze")?;
 
-    let input_path = validate_input_path(path)?;
+    let input_path = validate_input_path(path.as_ref())?;
     let file_size_bytes = fs::metadata(&input_path)?.len();
     ensure_input_size_supported(file_size_bytes)?;
 
@@ -714,21 +715,20 @@ fn inspect_page_text_signals(document: &Document, page_id: ObjectId) -> PageText
                 return result;
             }
         };
-    let content = match lopdf::content::Content::decode(&content_bytes) {
-        Ok(content) => content,
-        Err(_) => {
-            result.had_extraction_error = true;
-            return result;
-        }
-    };
 
-    // Image-only scanned pages carry no font resources: only check whether
-    // text-showing operators exist in the already-decoded operations.
+    // Image-only scanned pages carry no font resources: stream operations in
+    // O(1) memory to check whether any text-showing operator exists.
     if fonts.is_empty() {
-        result.has_text_showing_ops = content
-            .operations
-            .iter()
-            .any(|op| matches!(op.operator.as_ref(), "Tj" | "TJ" | "'" | "\""));
+        let parsed = super::content::visit_content_operations(&content_bytes, |op, _| {
+            if matches!(op, b"Tj" | b"TJ" | b"'" | b"\"") {
+                result.has_text_showing_ops = true;
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        if parsed.is_err() {
+            result.had_extraction_error = true;
+        }
         return result;
     }
 
@@ -746,21 +746,23 @@ fn inspect_page_text_signals(document: &Document, page_id: ObjectId) -> PageText
 
     let mut current_encoding: Option<&lopdf::Encoding<'_>> = None;
     let mut text_buf = String::new();
-    for operation in &content.operations {
-        match operation.operator.as_ref() {
-            "Tf" => match operation.operands.first().and_then(|op| op.as_name().ok()) {
+    let parsed = super::content::visit_content_operations(&content_bytes, |op, operands| {
+        match op {
+            b"Tf" => match operands
+                .first()
+                .and_then(super::content::ContentOperand::as_name)
+            {
                 Some(font_name) => current_encoding = encodings.get(font_name),
                 None => {
                     result.had_extraction_error = true;
                     current_encoding = None;
                 }
             },
-            "Tj" | "TJ" | "'" => {
+            b"Tj" | b"TJ" | b"'" => {
                 result.has_text_showing_ops = true;
                 if let Some(encoding) = current_encoding {
                     text_buf.clear();
-                    if collect_text_operands(&mut text_buf, encoding, &operation.operands).is_err()
-                    {
+                    if collect_text_operands(&mut text_buf, encoding, operands).is_err() {
                         result.had_extraction_error = true;
                     }
                     result.text_characters += text_buf
@@ -769,10 +771,10 @@ fn inspect_page_text_signals(document: &Document, page_id: ObjectId) -> PageText
                         .count();
                 }
             }
-            "\"" => {
+            b"\"" => {
                 result.has_text_showing_ops = true;
                 if let Some(encoding) = current_encoding {
-                    if let Some(string_operand) = operation.operands.get(2) {
+                    if let Some(string_operand) = operands.get(2) {
                         text_buf.clear();
                         if collect_text_operands(
                             &mut text_buf,
@@ -792,6 +794,10 @@ fn inspect_page_text_signals(document: &Document, page_id: ObjectId) -> PageText
             }
             _ => {}
         }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    if parsed.is_err() {
+        result.had_extraction_error = true;
     }
 
     result
@@ -800,14 +806,14 @@ fn inspect_page_text_signals(document: &Document, page_id: ObjectId) -> PageText
 fn collect_text_operands(
     text: &mut String,
     encoding: &lopdf::Encoding<'_>,
-    operands: &[Object],
+    operands: &[super::content::ContentOperand],
 ) -> lopdf::Result<()> {
     for operand in operands {
         match operand {
-            Object::String(bytes, _) => {
+            super::content::ContentOperand::String(bytes) => {
                 encoding.write_to_string(bytes, text)?;
             }
-            Object::Array(items) => {
+            super::content::ContentOperand::Array(items) => {
                 collect_text_operands(text, encoding, items)?;
             }
             _ => {}

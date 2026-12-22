@@ -219,8 +219,9 @@ impl<'a> DictScanner<'a> {
 
     fn next_operator(&mut self) -> Option<Operator> {
         self.last_operand = None;
+        let bounded = self.data.get(..self.end)?;
         loop {
-            let byte = *self.data.get(self.cursor)?;
+            let byte = *bounded.get(self.cursor)?;
             match byte {
                 // One-byte integer operands.
                 32..=246 => {
@@ -228,23 +229,23 @@ impl<'a> DictScanner<'a> {
                 }
                 // Two-byte positive / negative integers.
                 247..=250 => {
-                    let next = i64::from(*self.data.get(self.cursor + 1)?);
+                    let next = i64::from(*bounded.get(self.cursor + 1)?);
                     let value = (i64::from(byte) - 247) * 256 + next + 108;
                     self.record_operand(self.cursor, self.cursor + 2, value);
                 }
                 251..=254 => {
-                    let next = i64::from(*self.data.get(self.cursor + 1)?);
+                    let next = i64::from(*bounded.get(self.cursor + 1)?);
                     let value = -(i64::from(byte) - 251) * 256 - next - 108;
                     self.record_operand(self.cursor, self.cursor + 2, value);
                 }
                 // Fixed-size integers.
                 28 => {
-                    let value = read_be16(self.data, self.cursor + 1)? as i16;
+                    let value = read_be16(bounded, self.cursor + 1)? as i16;
                     self.record_operand(self.cursor, self.cursor + 3, i64::from(value));
                 }
                 29 => {
                     let value = i32::from_be_bytes(
-                        self.data
+                        bounded
                             .get(self.cursor + 1..self.cursor + 5)?
                             .try_into()
                             .ok()?,
@@ -255,13 +256,10 @@ impl<'a> DictScanner<'a> {
                 30 => {
                     let mut scan = self.cursor + 1;
                     loop {
-                        let pair = *self.data.get(scan)?;
+                        let pair = *bounded.get(scan)?;
                         scan += 1;
-                        if pair & 0x0F == 0x0F {
+                        if (pair >> 4) == 0x0F || (pair & 0x0F) == 0x0F {
                             break;
-                        }
-                        if scan >= self.end {
-                            return None;
                         }
                     }
                     self.cursor = scan;
@@ -269,7 +267,7 @@ impl<'a> DictScanner<'a> {
                 // Operators.
                 0..=21 => {
                     let operator = if byte == OP_ESC {
-                        let escaped = *self.data.get(self.cursor + 1)?;
+                        let escaped = *bounded.get(self.cursor + 1)?;
                         self.cursor += 2;
                         Operator::Two(byte, escaped)
                     } else {
@@ -340,10 +338,11 @@ fn index_object(data: &[u8], pos: usize, index: usize) -> Option<std::ops::Range
         }
         Some(value)
     };
-    // Offsets are 1-based from the byte preceding the object data.
-    let anchor = pos + 3 + (count + 1) * off_size - 1;
-    let start = anchor + read_offset(index)?.checked_sub(1)?;
-    let end = anchor + read_offset(index + 1)?.checked_sub(1)?;
+    // Offsets are 1-based from the byte preceding the object data (so
+    // data_start + (offset - 1) lands on the exact object byte).
+    let data_start = pos + 3 + (count + 1) * off_size;
+    let start = data_start.checked_add(read_offset(index)?.checked_sub(1)?)?;
+    let end = data_start.checked_add(read_offset(index + 1)?.checked_sub(1)?)?;
     if start <= end && end <= data.len() {
         Some(start..end)
     } else {
@@ -474,6 +473,31 @@ mod tests {
         let contains = |cid: u16| cids.contains(&cid);
         assert!(contains(49) && contains(37) && contains(39));
         assert!(contains(11760) && contains(31694) && contains(23326) && contains(38497));
+    }
+
+    #[test]
+    fn index_object_uses_exact_1_based_offsets_and_scanner_respects_end() {
+        // Minimal CFF INDEX with 2 objects: [0xAA, 0xBB] and [0xCC].
+        // count=2 (u16), offSize=1, offsets=[1, 3, 4], data=[0xAA, 0xBB, 0xCC].
+        let idx = [0, 2, 1, 1, 3, 4, 0xAA, 0xBB, 0xCC];
+        let first = index_object(&idx, 0, 0).expect("first object");
+        let second = index_object(&idx, 0, 1).expect("second object");
+        assert_eq!(&idx[first], &[0xAA, 0xBB]);
+        assert_eq!(&idx[second], &[0xCC]);
+
+        // DictScanner must stop at `end` even when valid operators follow it.
+        // Byte 0..2: integer 0 (byte 139) + OP_CHARSET (15)
+        // Byte 2..4: integer 1 (byte 140) + OP_CHAR_STRINGS (17) — past `end`!
+        let buf = [139u8, OP_CHARSET, 140u8, OP_CHAR_STRINGS];
+        let mut scanner = DictScanner::new(&buf, 0..2);
+        assert!(matches!(
+            scanner.next_operator(),
+            Some(Operator::One(OP_CHARSET))
+        ));
+        assert!(
+            scanner.next_operator().is_none(),
+            "scanner must not read past DICT end boundary"
+        );
     }
 
     #[test]

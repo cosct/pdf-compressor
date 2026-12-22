@@ -157,22 +157,25 @@ struct CompressionRuntime<'a> {
 /// `AppError::Encrypted`. An optimization that would not beat the original
 /// writes nothing and reports it.
 /// 按设置压缩 PDF 并回报进度与统计；加密文档矩阵与“不写更大输出”语义见上。
-pub fn compress_pdf_with_progress<F>(
-    path: &str,
+pub fn compress_pdf_with_progress<P, F>(
+    path: P,
     password: Option<&str>,
     settings: CompressionSettings,
     cancel_flag: Arc<AtomicBool>,
     mut report_progress: F,
 ) -> Result<CompressionResponse, AppError>
 where
+    P: AsRef<Path>,
     F: FnMut(ProgressUpdate),
 {
     let started_at = Instant::now();
-    ensure_not_cancelled(&cancel_flag, path)?;
+    let path_ref = path.as_ref();
+    let task_id = path_ref.to_string_lossy();
+    ensure_not_cancelled(&cancel_flag, &task_id)?;
     report_progress(ProgressUpdate::new("compressing", 5.0));
 
     // --- Validate input & read file metadata ---
-    let input_path = validate_input_path(path)?;
+    let input_path = validate_input_path(path_ref)?;
     let original_size_bytes = fs::metadata(&input_path)?.len();
     ensure_input_size_supported(original_size_bytes)?;
     let output_path = build_output_path(&input_path, &settings)?;
@@ -191,7 +194,7 @@ where
         password,
         settings,
         &cancel_flag,
-        path,
+        &task_id,
         started_at,
         &mut report_progress,
     )?;
@@ -932,10 +935,12 @@ where
 
     // Soft-mask streams carry Subtype /Image too — collect the ids referenced
     // as /SMask so the scan treats them as alpha auxiliaries of their parent
-    // image instead of standalone optimization targets. Masks referenced by
-    // more than one image must stay in the document (they are cloned for the
-    // task instead of moved) so every sharer keeps a valid target.
-    let mut smask_reference_counts: HashMap<ObjectId, usize> = HashMap::new();
+    // image instead of standalone optimization targets. Any mask with more than
+    // one incoming reference anywhere in the document (e.g. shared by multiple
+    // images OR also drawn directly as a page/form XObject) must stay in the
+    // document (cloned for the task instead of moved) so every non-SMask
+    // consumer keeps a valid target after the parent image gets a rebuilt mask.
+    let mut smask_object_ids: HashSet<ObjectId> = HashSet::new();
     for object in document.objects.values() {
         let Object::Stream(stream) = object else {
             continue;
@@ -949,14 +954,54 @@ where
             .ok()
             .and_then(|entry| entry.as_reference().ok())
         {
-            *smask_reference_counts.entry(smask_id).or_default() += 1;
+            smask_object_ids.insert(smask_id);
         }
     }
-    let smask_object_ids: HashSet<ObjectId> = smask_reference_counts.keys().copied().collect();
-    let shared_smask_ids: HashSet<ObjectId> = smask_reference_counts
-        .into_iter()
-        .filter_map(|(smask_id, count)| (count > 1).then_some(smask_id))
-        .collect();
+    let shared_smask_ids: HashSet<ObjectId> = if smask_object_ids.is_empty() {
+        HashSet::new()
+    } else {
+        let mut incoming_counts: HashMap<ObjectId, usize> =
+            HashMap::with_capacity(smask_object_ids.len());
+        fn count_target_refs(
+            object: &Object,
+            targets: &HashSet<ObjectId>,
+            counts: &mut HashMap<ObjectId, usize>,
+        ) {
+            match object {
+                Object::Reference(id) => {
+                    if targets.contains(id) {
+                        *counts.entry(*id).or_default() += 1;
+                    }
+                }
+                Object::Array(items) => {
+                    for item in items {
+                        count_target_refs(item, targets, counts);
+                    }
+                }
+                Object::Dictionary(dict) => {
+                    for (_, value) in dict {
+                        count_target_refs(value, targets, counts);
+                    }
+                }
+                Object::Stream(stream) => {
+                    for (_, value) in &stream.dict {
+                        count_target_refs(value, targets, counts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for object in document.objects.values() {
+            count_target_refs(object, &smask_object_ids, &mut incoming_counts);
+        }
+        for (_, value) in &document.trailer {
+            count_target_refs(value, &smask_object_ids, &mut incoming_counts);
+        }
+        incoming_counts
+            .into_iter()
+            .filter_map(|(smask_id, count)| (count > 1).then_some(smask_id))
+            .collect()
+    };
 
     let object_ids: Vec<ObjectId> = document.objects.keys().copied().collect();
     let total_objects = object_ids.len().max(1);

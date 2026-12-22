@@ -8,8 +8,8 @@
 //!                              [--quality 10-100] [--max-edge 100-8000] [--grayscale]
 //!                              [--bilevel g4] [--output-dir DIR] [--keep-metadata]
 //!                              [--target-size 5MB]
-//!   pdf-compressor-cli compress - --stdout [OPTIONS] < input.pdf > output.pdf
-//!   pdf-compressor-cli quick <input.pdf|directory> [more.pdf ...] [OPTIONS]
+//!   pdf-compressor-cli compress - --stdout \[OPTIONS\] < input.pdf > output.pdf
+//!   pdf-compressor-cli quick <input.pdf|directory> [more.pdf ...] \[OPTIONS\]
 //!
 //! `quick` is the headless background mode: it compresses each file next to
 //! the original, removes outputs that did not get smaller, prints a JSON
@@ -97,26 +97,131 @@ OTHER:
     -h, --help            Show this help";
 
 /// Parse a human size like `5MB`, `500K`, or a raw byte count. Negative,
-/// infinite, and NaN numbers are rejected (they would silently saturate).
+/// zero, infinite, NaN, and overflowing (> `u64::MAX`) values are rejected
+/// instead of silently saturating.
 fn parse_size(text: &str) -> Option<u64> {
     let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     let split_at = trimmed
         .find(|c: char| c.is_ascii_alphabetic())
         .unwrap_or(trimmed.len());
-    let (number, unit) = trimmed.split_at(split_at);
-    let value: f64 = number.trim().parse().ok()?;
+    let (number_raw, unit) = trimmed.split_at(split_at);
+    let number = number_raw.trim();
+    if number.is_empty() {
+        return None;
+    }
+    let multiplier_u64: u64 = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "K" | "KB" | "KIB" => 1024,
+        "M" | "MB" | "MIB" => 1024 * 1024,
+        "G" | "GB" | "GIB" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    // Exact integer path avoids precision loss and silent float saturation.
+    if number.bytes().all(|b| b.is_ascii_digit()) {
+        let int_val = number.parse::<u64>().ok()?;
+        return int_val.checked_mul(multiplier_u64);
+    }
+    let value: f64 = number.parse().ok()?;
     if !value.is_finite() || value < 0.0 {
         return None;
     }
-    let multiplier = match unit.trim().to_ascii_uppercase().as_str() {
-        "" | "B" => 1.0,
-        "K" | "KB" | "KIB" => 1024.0,
-        "M" | "MB" | "MIB" => 1024.0 * 1024.0,
-        "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
-        _ => return None,
-    };
-    Some((value * multiplier) as u64)
+    let scaled = value * (multiplier_u64 as f64);
+    // 2^64 as f64 is exact; anything >= 2^64 (or non-finite) would saturate.
+    const U64_UPPER_BOUND: f64 = 18_446_744_073_709_551_616.0;
+    if !scaled.is_finite() || scaled < 0.0 || scaled >= U64_UPPER_BOUND {
+        return None;
+    }
+    Some(scaled as u64)
 }
+
+/// Strictly validate that every token in `args` is a recognized flag (or value
+/// belonging to a recognized value-taking flag) for the active subcommand.
+fn validate_flags(
+    args: &[String],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+) -> Result<(), String> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some((flag, value)) = arg.split_once('=') {
+            if value_flags.contains(&flag) {
+                if value.is_empty() {
+                    return Err(format!("{flag} requires a non-empty value"));
+                }
+                index += 1;
+                continue;
+            }
+            if bool_flags.contains(&flag) {
+                return Err(format!("{flag} does not accept a value"));
+            }
+            return Err(format!("unknown flag: {flag}"));
+        }
+        if value_flags.contains(&arg.as_str()) {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| format!("{arg} requires a value"))?;
+            if value.starts_with("--") {
+                return Err(format!(
+                    "{arg} requires a value, but the next argument looks like a flag: {value}"
+                ));
+            }
+            index += 2;
+            continue;
+        }
+        if bool_flags.contains(&arg.as_str()) {
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(format!("unknown flag: {arg}"));
+        }
+        return Err(format!("unexpected argument: {arg}"));
+    }
+    Ok(())
+}
+
+const ANALYZE_VALUE_FLAGS: &[&str] = &["--password"];
+const ANALYZE_BOOL_FLAGS: &[&str] = &[];
+
+const COMPRESS_VALUE_FLAGS: &[&str] = &[
+    "--preset",
+    "--quality",
+    "--max-edge",
+    "--bilevel",
+    "--target-size",
+    "--output-dir",
+    "--password",
+];
+const COMPRESS_BOOL_FLAGS: &[&str] = &[
+    "--grayscale",
+    "--subset-fonts",
+    "--convert-cmyk",
+    "--no-convert-cmyk",
+    "--keep-metadata",
+    "--stdout",
+];
+
+const QUICK_VALUE_FLAGS: &[&str] = &[
+    "--preset",
+    "--quality",
+    "--max-edge",
+    "--bilevel",
+    "--target-size",
+    "--output-dir",
+    "--password",
+];
+const QUICK_BOOL_FLAGS: &[&str] = &[
+    "--grayscale",
+    "--subset-fonts",
+    "--convert-cmyk",
+    "--no-convert-cmyk",
+    "--keep-metadata",
+    "--no-notify",
+];
 
 /// Read `--name value` or `--name=value` from the argument list. A value
 /// that itself starts with `--` is rejected: it is almost certainly the
@@ -190,22 +295,49 @@ fn split_quick_inputs(args: &[String]) -> Result<(Vec<String>, Vec<String>), Str
 
 fn compression_overrides(rest: &[String]) -> Result<CompressionSettingsOverrides, AppError> {
     let config_error = |message: String| AppError::Config(message);
+    let preset = match flag_value(rest, "--preset").map_err(config_error)? {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "maximum" | "balanced" | "conservative" => Some(raw),
+            _ => {
+                return Err(AppError::Config(format!(
+                    "--preset got an invalid value: {raw} (expected maximum, balanced, or conservative)"
+                )));
+            }
+        },
+        None => None,
+    };
     let bilevel_codec = match flag_value(rest, "--bilevel").map_err(config_error)? {
-        Some(raw) => {
-            let codec = BilevelCodec::from_optional_str(Some(&raw));
-            if codec.uses_ccitt() && !raw.to_ascii_lowercase().contains("g4") {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "g4" | "ccitt-g4" | "ccitt" => Some(BilevelCodec::CcittG4),
+            "jpeg" | "jpg" => Some(BilevelCodec::Jpeg),
+            _ => {
                 return Err(AppError::Config(format!(
                     "--bilevel got an invalid value: {raw} (expected g4 or jpeg)"
                 )));
             }
-            Some(codec)
-        }
+        },
         None => None,
     };
+    let image_quality = parsed_flag::<u8>(rest, "--quality").map_err(config_error)?;
+    if let Some(q) = image_quality {
+        if !(10..=100).contains(&q) {
+            return Err(AppError::Config(format!(
+                "--quality got an out-of-range value: {q} (expected 10-100)"
+            )));
+        }
+    }
+    let max_image_size_px = parsed_flag::<u16>(rest, "--max-edge").map_err(config_error)?;
+    if let Some(edge) = max_image_size_px {
+        if !(100..=8000).contains(&edge) {
+            return Err(AppError::Config(format!(
+                "--max-edge got an out-of-range value: {edge} (expected 100-8000)"
+            )));
+        }
+    }
     Ok(CompressionSettingsOverrides {
-        preset: flag_value(rest, "--preset").map_err(config_error)?,
-        image_quality: parsed_flag::<u8>(rest, "--quality").map_err(config_error)?,
-        max_image_size_px: parsed_flag::<u16>(rest, "--max-edge").map_err(config_error)?,
+        preset,
+        image_quality,
+        max_image_size_px,
         output_dir: flag_value(rest, "--output-dir").map_err(config_error)?,
         bilevel_codec,
         grayscale: if rest.iter().any(|arg| arg == "--grayscale") {
@@ -401,6 +533,7 @@ fn collect_pdfs(dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
 
 fn run_quick(rest: &[String], notify: bool) -> Result<QuickSummary, AppError> {
     let (raw_inputs, flags) = split_quick_inputs(rest).map_err(AppError::Config)?;
+    validate_flags(&flags, QUICK_VALUE_FLAGS, QUICK_BOOL_FLAGS).map_err(AppError::Config)?;
     let inputs = expand_quick_inputs(&raw_inputs).map_err(AppError::Config)?;
     if raw_inputs.is_empty() {
         return Err(AppError::Config(
@@ -750,19 +883,26 @@ fn run(args: &[String]) -> Result<RunOutput, AppError> {
         .ok_or_else(|| AppError::Config("missing input path".to_string()))?
         .clone();
 
+    let flag_args = &rest[1..];
     match command.as_str() {
-        "analyze" => analyze_pdf_with_progress(
-            &input,
-            password_arg(rest)?.as_deref(),
-            None,
-            &Arc::new(AtomicBool::new(false)),
-            |_| {},
-        )
-        .map(|response| serde_json::to_string_pretty(&response).expect("serializable"))
-        .map(RunOutput::Text),
+        "analyze" => {
+            validate_flags(flag_args, ANALYZE_VALUE_FLAGS, ANALYZE_BOOL_FLAGS)
+                .map_err(AppError::Config)?;
+            analyze_pdf_with_progress(
+                &input,
+                password_arg(flag_args)?.as_deref(),
+                None,
+                &Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .map(|response| serde_json::to_string_pretty(&response).expect("serializable"))
+            .map(RunOutput::Text)
+        }
         "compress" => {
-            if rest.iter().any(|arg| arg == "--stdout") {
-                return run_stdout_compress(rest, &input);
+            validate_flags(flag_args, COMPRESS_VALUE_FLAGS, COMPRESS_BOOL_FLAGS)
+                .map_err(AppError::Config)?;
+            if flag_args.iter().any(|arg| arg == "--stdout") {
+                return run_stdout_compress(flag_args, &input);
             }
             if input == "-" {
                 return Err(AppError::Config(
@@ -772,9 +912,9 @@ fn run(args: &[String]) -> Result<RunOutput, AppError> {
                 ));
             }
             // Flag parsing errors are surfaced through AppError::Config.
-            let overrides = compression_overrides(rest)?;
-            let target_bytes = target_size_bytes(rest)?;
-            let password = password_arg(rest)?;
+            let overrides = compression_overrides(flag_args)?;
+            let target_bytes = target_size_bytes(flag_args)?;
+            let password = password_arg(flag_args)?;
             let settings = CompressionSettings::from_sources(None, overrides);
             let mut no_progress = |_| {};
 
@@ -1017,10 +1157,30 @@ mod tests {
     }
 
     #[test]
-    fn parse_size_rejects_garbage() {
+    fn parse_size_rejects_garbage_and_overflow() {
         assert_eq!(parse_size("abc"), None);
         assert_eq!(parse_size("5TB"), None);
         assert_eq!(parse_size(""), None);
+        assert_eq!(parse_size("-10MB"), None);
+        assert_eq!(parse_size("99999999999999999999GB"), None);
+        assert_eq!(parse_size("1e30"), None);
+        assert_eq!(parse_size("18446744073709551616"), None);
+    }
+
+    #[test]
+    fn cli_rejects_unknown_flags_and_invalid_enums() {
+        assert!(super::validate_flags(
+            &args(&["--qualty", "99"]),
+            super::COMPRESS_VALUE_FLAGS,
+            super::COMPRESS_BOOL_FLAGS,
+        )
+        .is_err());
+        assert!(compression_overrides(&args(&["--preset", "typo"])).is_err());
+        assert!(compression_overrides(&args(&["--bilevel", "not-g4"])).is_err());
+        assert!(compression_overrides(&args(&["--quality", "105"])).is_err());
+        assert!(compression_overrides(&args(&["--max-edge", "50"])).is_err());
+        assert!(compression_overrides(&args(&["--bilevel", "g4"])).is_ok());
+        assert!(compression_overrides(&args(&["--preset", "balanced"])).is_ok());
     }
 
     #[test]

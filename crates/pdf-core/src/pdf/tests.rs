@@ -7682,3 +7682,590 @@ fn analyze_bytes_twin_rejects_garbage_as_pdf_build() {
         "unparseable bytes map to PdfBuild, got {error:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 1.0 post-review P1 & resource/font graph fidelity regressions (poppler-gated)
+// ---------------------------------------------------------------------------
+
+fn assert_renders_match(before: &image::RgbImage, after: &image::RgbImage, max_mean_abs: f64) {
+    assert_eq!(before.dimensions(), after.dimensions(), "page geometry");
+    let total_diff: u64 = before
+        .as_raw()
+        .iter()
+        .zip(after.as_raw())
+        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+        .sum();
+    let mean_abs = total_diff as f64 / before.as_raw().len() as f64;
+    assert!(
+        mean_abs <= max_mean_abs,
+        "rendered output diverged: mean abs RGB diff {mean_abs:.3} > {max_mean_abs}"
+    );
+}
+
+#[test]
+fn p1_content_operation_budget_avoids_amplification() {
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let mut bomb = Stream::new(dictionary! {}, b"q\nQ\n".repeat(500_000));
+    let _ = bomb.compress();
+    let content_id = doc.add_object(bomb);
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => content_id,
+        "Resources" => dictionary! {}, "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+    });
+    rereview_finish_pages(&mut doc, pages, vec![page]);
+    let mut bytes = Vec::new();
+    doc.save_modern(&mut bytes).expect("save bomb fixture");
+
+    let analysis = analyze_pdf_bytes_with_progress(&bytes, None, None, &noop_cancel_flag(), |_| {})
+        .expect("analysis must complete cleanly under op budget");
+    assert_eq!(analysis.page_count, 1);
+    assert!(
+        analysis
+            .notices
+            .iter()
+            .any(|n| n.code == "analysis.warning.textExtractionFallback"),
+        "over-budget content stream must report extraction fallback"
+    );
+}
+
+#[test]
+fn p1_legal_ff_whitespace_preserves_trailing_fonts_and_render() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut doc = Document::with_version("1.5");
+    let f1 = doc.add_object(
+        dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" },
+    );
+    let f2 = doc.add_object(
+        dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier" },
+    );
+    let pages = doc.new_object_id();
+    let page = rereview_add_page(
+        &mut doc,
+        pages,
+        Object::Dictionary(dictionary! { "Font" => dictionary! { "F1" => f1, "F2" => f2 } }),
+        b"BT /F1 24 Tf 30 120 Td (BEFORE) Tj ET\n\x0cBT /F2 24 Tf 30 60 Td (AFTER) Tj ET\n",
+    );
+    rereview_finish_pages(&mut doc, pages, vec![page]);
+    let input = dir.path().join("legal-ff.pdf");
+    rereview_save_with_headroom(&mut doc, &input);
+
+    let response = compress_pdf_with_progress(
+        input.to_str().unwrap(),
+        None,
+        rereview_settings(),
+        noop_cancel_flag(),
+        |_| {},
+    )
+    .expect("compression must succeed");
+    assert!(response.output_was_smaller);
+
+    let before = rereview_render(&input, dir.path(), "before", 1);
+    let after = rereview_render(Path::new(&response.output_path), dir.path(), "after", 1);
+    assert_renders_match(&before, &after, 0.0);
+}
+
+#[cfg(feature = "subset-fonts")]
+#[test]
+fn p1_indirect_annots_preserves_resources_and_glyphs() {
+    for mode in ["resources", "glyphs"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut doc = Document::load_mem(&crate::testutil::build_type0_pdf_bytes())
+            .expect("load type0 fixture");
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let page_dict = doc.get_object(page_id).unwrap().as_dict().unwrap().clone();
+        let resources_id = page_dict.get(b"Resources").unwrap().as_reference().unwrap();
+        let helvetica = doc.add_object(
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" },
+        );
+        doc.get_object_mut(resources_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .get_mut(b"Font")
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("F2", helvetica);
+        let page_content = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 36 Tf 30 120 Td <0016> Tj ET".to_vec(),
+        ));
+        let ap_bytes: &[u8] = if mode == "resources" {
+            b"BT /F2 36 Tf 20 15 Td (STAMP) Tj ET"
+        } else {
+            b"BT /F1 36 Tf 20 15 Td <0022> Tj ET"
+        };
+        let ap_stream = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 140.into(), 70.into()],
+                "Resources" => resources_id,
+            },
+            ap_bytes.to_vec(),
+        ));
+        let annot = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Stamp",
+            "Rect" => vec![20.into(), 20.into(), 160.into(), 90.into()],
+            "F" => 4,
+            "AP" => dictionary! { "N" => ap_stream },
+        });
+        let annots_array = doc.add_object(Object::Array(vec![Object::Reference(annot)]));
+        let page_mut = doc.get_object_mut(page_id).unwrap().as_dict_mut().unwrap();
+        page_mut.set("Contents", page_content);
+        page_mut.set("Annots", annots_array);
+
+        let input = dir.path().join(format!("indirect-annots-{mode}.pdf"));
+        rereview_save_with_headroom(&mut doc, &input);
+        let mut settings = rereview_settings();
+        settings.subset_fonts = true;
+        let response = compress_pdf_with_progress(
+            input.to_str().unwrap(),
+            None,
+            settings,
+            noop_cancel_flag(),
+            |_| {},
+        )
+        .expect("compression must succeed");
+        assert!(response.output_was_smaller);
+        assert!(
+            !response
+                .notices
+                .iter()
+                .any(|n| n.code == "compress.note.fontsSubsetted"),
+            "indirect /Annots with /AP must abort font subsetting"
+        );
+        let before = rereview_render(&input, dir.path(), "before", 1);
+        let after = rereview_render(Path::new(&response.output_path), dir.path(), "after", 1);
+        assert_renders_match(&before, &after, 0.0);
+    }
+}
+
+#[cfg(feature = "subset-fonts")]
+#[test]
+fn p1_shared_descendant_font_subsets_both_type0_consumers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut doc =
+        Document::load_mem(&crate::testutil::build_type0_pdf_bytes()).expect("load type0 fixture");
+    let page_id = *doc.get_pages().values().next().unwrap();
+    let resources_id = doc
+        .get_object(page_id)
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"Resources")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let f1_id = doc
+        .get_object(resources_id)
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"Font")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"F1")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let f2_dict = doc.get_object(f1_id).unwrap().as_dict().unwrap().clone();
+    let f2_id = doc.add_object(f2_dict);
+    doc.get_object_mut(resources_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .get_mut(b"Font")
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("F2", f2_id);
+    let content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 36 Tf 30 120 Td <0016> Tj ET BT /F2 36 Tf 90 120 Td <0022> Tj ET".to_vec(),
+    ));
+    doc.get_object_mut(page_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Contents", content);
+
+    let input = dir.path().join("shared-descendant.pdf");
+    rereview_save(&mut doc, &input);
+    let mut settings = rereview_settings();
+    settings.subset_fonts = true;
+    let response = compress_pdf_with_progress(
+        input.to_str().unwrap(),
+        None,
+        settings,
+        noop_cancel_flag(),
+        |_| {},
+    )
+    .expect("compression must succeed");
+    assert!(
+        response
+            .notices
+            .iter()
+            .any(|n| n.code == "compress.note.fontsSubsetted"),
+        "shared descendant should still subset cleanly"
+    );
+    let before = rereview_render(&input, dir.path(), "before", 1);
+    let after = rereview_render(Path::new(&response.output_path), dir.path(), "after", 1);
+    assert_renders_match(&before, &after, 0.0);
+}
+
+#[cfg(feature = "subset-fonts")]
+#[test]
+fn p1_form_inherited_font_keeps_glyph_in_subset() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut doc =
+        Document::load_mem(&crate::testutil::build_type0_pdf_bytes()).expect("load type0 fixture");
+    let page_id = *doc.get_pages().values().next().unwrap();
+    let resources_id = doc
+        .get_object(page_id)
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"Resources")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let form_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 240.into(), 200.into()],
+            "Resources" => dictionary! {},
+        },
+        b"BT 90 120 Td <0022> Tj ET".to_vec(),
+    ));
+    doc.get_object_mut(resources_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("XObject", dictionary! { "Fm" => form_id });
+    let content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 36 Tf 30 120 Td <0016> Tj ET /Fm Do".to_vec(),
+    ));
+    doc.get_object_mut(page_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Contents", content);
+
+    let input = dir.path().join("form-inherited-font.pdf");
+    rereview_save(&mut doc, &input);
+    let mut settings = rereview_settings();
+    settings.subset_fonts = true;
+    let response = compress_pdf_with_progress(
+        input.to_str().unwrap(),
+        None,
+        settings,
+        noop_cancel_flag(),
+        |_| {},
+    )
+    .expect("compression must succeed");
+    assert!(
+        response
+            .notices
+            .iter()
+            .any(|n| n.code == "compress.note.fontsSubsetted"),
+        "form with inherited font should still subset cleanly"
+    );
+    let before = rereview_render(&input, dir.path(), "before", 1);
+    let after = rereview_render(Path::new(&response.output_path), dir.path(), "after", 1);
+    assert_renders_match(&before, &after, 0.0);
+}
+
+#[test]
+fn p1_smask_drawn_directly_survives_parent_recompression() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut doc = Document::with_version("1.5");
+    let (w, h) = (256usize, 256usize);
+    let mask: Vec<u8> = (0..h).flat_map(|_| (0..w).map(|x| x as u8)).collect();
+    let rgb: Vec<u8> = (0..h)
+        .flat_map(|y| (0..w).flat_map(move |x| [x as u8, y as u8, 120u8]))
+        .collect();
+    let mask_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 256, "Height" => 256,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        },
+        mask,
+    ));
+    let color_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 256, "Height" => 256,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            "SMask" => mask_id,
+        },
+        rgb,
+    ));
+    let pages = doc.new_object_id();
+    let page = rereview_add_page(
+        &mut doc,
+        pages,
+        Object::Dictionary(dictionary! {
+            "XObject" => dictionary! { "Color" => color_id, "MaskView" => mask_id }
+        }),
+        b"q 256 0 0 256 0 0 cm /Color Do Q q 256 0 0 256 260 0 cm /MaskView Do Q",
+    );
+    doc.get_object_mut(page)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("MediaBox", vec![0.into(), 0.into(), 520.into(), 260.into()]);
+    rereview_finish_pages(&mut doc, pages, vec![page]);
+
+    let input = dir.path().join("smask-drawn-directly.pdf");
+    rereview_save(&mut doc, &input);
+    let response = compress_pdf_with_progress(
+        input.to_str().unwrap(),
+        None,
+        rereview_settings(),
+        noop_cancel_flag(),
+        |_| {},
+    )
+    .expect("compression must succeed");
+    assert_eq!(response.images_recompressed, 1);
+
+    let before = rereview_render(&input, dir.path(), "before", 1);
+    let after = rereview_render(Path::new(&response.output_path), dir.path(), "after", 1);
+    // Right half is the directly drawn MaskView — must be bit-identical.
+    for y in 0..before.height() {
+        for x in 260..before.width() {
+            assert_eq!(
+                before.get_pixel(x, y),
+                after.get_pixel(x, y),
+                "MaskView pixel ({x}, {y}) must survive parent SMask rewrite"
+            );
+        }
+    }
+    assert_renders_match(&before, &after, 2.0);
+}
+
+#[cfg(feature = "ccitt")]
+#[test]
+fn p1_g4_inverted_decode_renders_identically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut doc = Document::with_version("1.5");
+    let (w, h) = (512usize, 256usize);
+    let raw: Vec<u8> = (0..h)
+        .flat_map(|_| (0..w).map(|x| if (x / 16) % 2 == 1 { 255 } else { 0 }))
+        .collect();
+    let image_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 512, "Height" => 256,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+            "Decode" => vec![1.into(), 0.into()],
+        },
+        raw,
+    ));
+    let pages = doc.new_object_id();
+    let page = rereview_add_page(
+        &mut doc,
+        pages,
+        Object::Dictionary(dictionary! { "XObject" => dictionary! { "Im" => image_id } }),
+        b"q 512 0 0 256 0 0 cm /Im Do Q",
+    );
+    doc.get_object_mut(page)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("MediaBox", vec![0.into(), 0.into(), 512.into(), 256.into()]);
+    rereview_finish_pages(&mut doc, pages, vec![page]);
+    let input = dir.path().join("g4-inverted-decode.pdf");
+    rereview_save(&mut doc, &input);
+
+    let mut settings = rereview_settings();
+    settings.max_image_size_px = 512;
+    settings.max_image_size_percent = None;
+    settings.grayscale = true;
+    settings.bilevel_codec = crate::pdf::BilevelCodec::CcittG4;
+    let response = compress_pdf_with_progress(
+        input.to_str().unwrap(),
+        None,
+        settings,
+        noop_cancel_flag(),
+        |_| {},
+    )
+    .expect("compression must succeed");
+    assert_eq!(response.images_recompressed, 1);
+    let reloaded = Document::load(&response.output_path).unwrap();
+    let rebuilt = sole_image_stream(&reloaded);
+    assert!(
+        rebuilt.dict.get(b"Decode").is_err(),
+        "G4 rebuilt stream must strip inherited /Decode"
+    );
+
+    let before = rereview_render(&input, dir.path(), "before", 1);
+    let after = rereview_render(Path::new(&response.output_path), dir.path(), "after", 1);
+    assert_renders_match(&before, &after, 0.0);
+}
+
+#[test]
+fn p1_indexed_decode_preserves_palette_index_rendering() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut doc = Document::with_version("1.5");
+    let image_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 512, "Height" => 256, "BitsPerComponent" => 8,
+            "ColorSpace" => vec![
+                Object::Name(b"Indexed".to_vec()),
+                Object::Name(b"DeviceGray".to_vec()),
+                Object::Integer(1),
+                Object::String(vec![0x20, 0xB4], lopdf::StringFormat::Hexadecimal),
+            ],
+            "Decode" => vec![1.into(), 0.into()],
+        },
+        vec![0u8; 512 * 256],
+    ));
+    rereview_one_image_page(&mut doc, image_id);
+    let input = dir.path().join("indexed-decode.pdf");
+    rereview_save_with_headroom(&mut doc, &input);
+
+    let response = compress_pdf_with_progress(
+        input.to_str().unwrap(),
+        None,
+        rereview_settings(),
+        noop_cancel_flag(),
+        |_| {},
+    )
+    .expect("compression must succeed");
+    assert_eq!(
+        response.images_recompressed, 0,
+        "non-default Indexed /Decode must stay untouched"
+    );
+
+    let before = rereview_render(&input, dir.path(), "before", 1);
+    let after = rereview_render(Path::new(&response.output_path), dir.path(), "after", 1);
+    assert_renders_match(&before, &after, 0.0);
+}
+
+#[cfg(feature = "subset-fonts")]
+#[test]
+fn sec2_pattern_and_extgstate_smask_opt_out_of_cleanup_and_subsetting() {
+    for mode in ["pattern_in_form", "extgstate_smask"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut doc = Document::load_mem(&crate::testutil::build_type0_pdf_bytes())
+            .expect("load type0 fixture");
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let resources_id = doc
+            .get_object(page_id)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Resources")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let unused_font = doc.add_object(
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier" },
+        );
+        doc.get_object_mut(resources_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .get_mut(b"Font")
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("F2", unused_font);
+
+        if mode == "pattern_in_form" {
+            let pattern = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "Pattern", "PatternType" => 1, "PaintType" => 1,
+                    "TilingType" => 1, "BBox" => vec![0.into(), 0.into(), 50.into(), 50.into()],
+                    "XStep" => 50, "YStep" => 50, "Resources" => resources_id,
+                },
+                b"BT /F1 18 Tf 0 10 Td <0022> Tj ET".to_vec(),
+            ));
+            let form = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+                    "Resources" => dictionary! { "Pattern" => dictionary! { "P1" => pattern } },
+                },
+                b"q /Pattern cs /P1 scn 0 0 100 100 re f Q".to_vec(),
+            ));
+            doc.get_object_mut(resources_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("XObject", dictionary! { "Fm" => form });
+            let content = doc.add_object(Stream::new(
+                dictionary! {},
+                b"BT /F1 36 Tf 30 120 Td <0016> Tj ET /Fm Do".to_vec(),
+            ));
+            doc.get_object_mut(page_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Contents", content);
+        } else {
+            let mask_group = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 240.into(), 200.into()],
+                    "Group" => dictionary! { "S" => "Transparency", "CS" => "DeviceGray" },
+                    "Resources" => resources_id,
+                },
+                b"BT /F1 36 Tf 90 120 Td <0022> Tj ET".to_vec(),
+            ));
+            let gs = doc.add_object(dictionary! {
+                "Type" => "ExtGState",
+                "SMask" => dictionary! { "S" => "Luminosity", "G" => mask_group },
+            });
+            doc.get_object_mut(resources_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("ExtGState", dictionary! { "GS1" => gs });
+            let content = doc.add_object(Stream::new(
+                dictionary! {},
+                b"q /GS1 gs 0 0 240 200 re f Q BT /F1 36 Tf 30 120 Td <0016> Tj ET".to_vec(),
+            ));
+            doc.get_object_mut(page_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Contents", content);
+        }
+
+        let input = dir.path().join(format!("sec2-{mode}.pdf"));
+        rereview_save_with_headroom(&mut doc, &input);
+        let mut settings = rereview_settings();
+        settings.subset_fonts = true;
+        let response = compress_pdf_with_progress(
+            input.to_str().unwrap(),
+            None,
+            settings,
+            noop_cancel_flag(),
+            |_| {},
+        )
+        .expect("compression must succeed");
+        assert!(
+            !response
+                .notices
+                .iter()
+                .any(|n| n.code == "compress.note.fontsSubsetted"),
+            "{mode}: must conservatively skip font subsetting"
+        );
+        assert!(
+            !response
+                .notices
+                .iter()
+                .any(|n| n.code == "compress.note.resourcesCleaned"),
+            "{mode}: must conservatively skip resource cleanup"
+        );
+        let before = rereview_render(&input, dir.path(), "before", 1);
+        let after = rereview_render(Path::new(&response.output_path), dir.path(), "after", 1);
+        assert_renders_match(&before, &after, 0.0);
+    }
+}

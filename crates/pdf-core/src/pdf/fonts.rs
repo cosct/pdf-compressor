@@ -30,14 +30,16 @@
 //! 与非候选字体共享的字体程序、或任一处无法解析的 `Tf` 名字，都会整体放弃本轮。
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{atomic::AtomicBool, Arc};
 
-use lopdf::content::Content;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 
 use super::cff;
+use super::content::{page_content_bytes_strict, visit_content_operations, ContentOperand};
 use super::ensure_not_cancelled;
-use super::{decoded_page_content_with_limit, MAX_CONTENT_STREAM_BYTES};
+use super::resources::{page_has_unsafe_annotations, resources_have_unwalked_content};
+use super::MAX_CONTENT_STREAM_BYTES;
 use crate::error::AppError;
 
 /// Bomb caps for font-adjacent streams: real font programs are at most tens
@@ -127,7 +129,7 @@ pub(crate) fn has_subsettable_candidates(document: &Document) -> bool {
 
 pub(crate) fn subset_embedded_fonts(
     document: &mut Document,
-    cached_page_contents: HashMap<ObjectId, Content>,
+    cached_page_contents: HashMap<ObjectId, Vec<u8>>,
     cancel_flag: &Arc<AtomicBool>,
     task_id: &str,
 ) -> Result<FontSubsetOutcome, AppError> {
@@ -141,15 +143,18 @@ pub(crate) fn subset_embedded_fonts(
     let mut cached_page_contents = cached_page_contents;
 
     // --- Phase 2: collect the CIDs each content tree draws ---
-    // One unresolvable `Tf` name could be a resource-inheritance fallback
-    // against a font we are about to subset — abort the whole pass instead.
+    // One unresolvable `Tf` name, undecodable page content, appearance stream,
+    // tiling pattern, or ExtGState soft-mask group could draw glyphs from a
+    // font we are about to subset — abort the whole pass instead.
     let mut used_cids: HashMap<ObjectId, HashSet<u16>> = HashMap::new();
-    let mut visited_forms: HashSet<ObjectId> = HashSet::new();
+    let mut active_forms: HashSet<ObjectId> = HashSet::new();
+    let mut visited_forms: HashSet<(ObjectId, Option<ObjectId>)> = HashSet::new();
     for page_id in pages.values().copied() {
         // Annotation appearance streams are content streams of their own
-        // that this walk never sees — one /AP anywhere aborts the pass.
+        // that this walk never sees — one /AP (direct or indirect /Annots)
+        // anywhere aborts the pass.
         if let Some(Object::Dictionary(page_dict)) = document.objects.get(&page_id) {
-            if page_has_appearance_streams(document, page_dict) {
+            if page_has_unsafe_annotations(document, page_dict) {
                 return Ok(FontSubsetOutcome::default());
             }
         }
@@ -157,23 +162,26 @@ pub(crate) fn subset_embedded_fonts(
             Some(resources) => resources,
             None => continue,
         };
-        let Some(content) = cached_page_contents.remove(&page_id).or_else(|| {
-            decoded_page_content_with_limit(document, page_id, MAX_CONTENT_STREAM_BYTES)
-        }) else {
-            continue;
+        let Some(content_bytes) = cached_page_contents
+            .remove(&page_id)
+            .or_else(|| page_content_bytes_strict(document, page_id, MAX_CONTENT_STREAM_BYTES))
+        else {
+            return Ok(FontSubsetOutcome::default());
         };
         if !collect_context_cids(
             document,
-            &content,
+            &content_bytes,
             resources,
             &candidates,
+            None,
             &mut used_cids,
+            &mut active_forms,
             &mut visited_forms,
-        )? {
+        ) {
             return Ok(FontSubsetOutcome::default());
         }
     }
-    // Release any unused cached content trees before Phase 3 allocates subsets.
+    // Release any unused cached content bytes before Phase 3 allocates subsets.
     drop(cached_page_contents);
 
     // --- Phase 3: subset per font file (candidates may share one program) ---
@@ -192,14 +200,27 @@ pub(crate) fn subset_embedded_fonts(
 
         // A program shared with any font outside the candidate set keeps its
         // glyphs — the other consumer's numbering would break under the subset.
+        // Check all three consumer classes: simple fonts, Type0 dictionaries
+        // (even if two Type0s share one CIDFont descendant!), and CIDFont
+        // dictionaries directly.
+        let candidate_type0s: HashSet<ObjectId> = type0_ids.iter().copied().collect();
         let candidate_descendants: HashSet<ObjectId> = type0_ids
             .iter()
             .filter_map(|id| candidates.get(id))
             .map(|candidate| candidate.descendant_id)
             .collect();
         if consumers
+            .simple_by_file
             .get(&font_file_id)
-            .is_some_and(|ids| ids.iter().any(|id| !candidate_descendants.contains(id)))
+            .is_some_and(|ids| !ids.is_empty())
+            || consumers
+                .type0_by_file
+                .get(&font_file_id)
+                .is_some_and(|ids| ids.iter().any(|id| !candidate_type0s.contains(id)))
+            || consumers
+                .cidfont_by_file
+                .get(&font_file_id)
+                .is_some_and(|ids| ids.iter().any(|id| !candidate_descendants.contains(id)))
         {
             continue;
         }
@@ -235,7 +256,7 @@ pub(crate) fn subset_embedded_fonts(
                 break;
             }
         }
-        if old_gids.is_empty() {
+        if old_gids.len() <= 1 {
             continue;
         }
 
@@ -335,9 +356,14 @@ pub(crate) fn subset_embedded_fonts(
         font_file.set_content(final_program);
         outcome.bytes_saved += saved;
 
-        // Bridge each font's unchanged CIDs to the new glyph numbering. A
-        // CIDFontType0 needs nothing here — its bridge lives inside the
-        // rewritten charset.
+        // Bridge each unique descendant CIDFont's unchanged CIDs to the new
+        // glyph numbering. Multiple Type0 fonts may share one descendant
+        // CIDFont (and therefore one `/CIDToGIDMap`); union all their CIDs
+        // before rewriting so a second Type0 never overwrites the first's
+        // mappings. A CIDFontType0 needs nothing here — its bridge lives
+        // inside the rewritten charset.
+        let mut cids_by_descendant: HashMap<ObjectId, (&Type0Candidate, HashSet<u16>)> =
+            HashMap::new();
         for type0_id in &type0_ids {
             let Some(candidate) = candidates.get(type0_id) else {
                 continue;
@@ -345,9 +371,15 @@ pub(crate) fn subset_embedded_fonts(
             let Some(cids) = used_cids.get(type0_id) else {
                 continue;
             };
+            let entry = cids_by_descendant
+                .entry(candidate.descendant_id)
+                .or_insert_with(|| (candidate, HashSet::new()));
+            entry.1.extend(cids.iter().copied());
+        }
+        for (_, (candidate, union_cids)) in cids_by_descendant {
             let rewired = match &candidate.mapping {
                 CidMapping::CffCharset { .. } => true,
-                _ => rewire_descendant_font(document, candidate, cids, &remapper),
+                _ => rewire_descendant_font(document, candidate, &union_cids, &remapper),
             };
             if rewired {
                 outcome.fonts_subsetted += 1;
@@ -542,39 +574,31 @@ fn cff_mapping(
     ))
 }
 
-/// Annotation appearance streams carry their own content (and resources)
-/// that may draw any embedded font — a context this pass never walks.
-fn page_has_appearance_streams(document: &Document, page_dict: &Dictionary) -> bool {
-    let Ok(Object::Array(annotations)) = page_dict.get(b"Annots") else {
-        return false;
-    };
-    annotations.iter().any(|annotation| {
-        let annotation_dict = match annotation {
-            Object::Reference(annotation_id) => match document.objects.get(annotation_id) {
-                Some(Object::Dictionary(dict)) => Some(dict),
-                _ => None,
-            },
-            Object::Dictionary(dict) => Some(dict),
-            _ => None,
-        };
-        annotation_dict.is_some_and(|dict| dict.get(b"AP").is_ok())
-    })
+#[derive(Default)]
+struct FontFileConsumers {
+    type0_by_file: HashMap<ObjectId, HashSet<ObjectId>>,
+    cidfont_by_file: HashMap<ObjectId, HashSet<ObjectId>>,
+    simple_by_file: HashMap<ObjectId, HashSet<ObjectId>>,
 }
 
-/// Map each embedded TrueType program to every font dictionary consuming
-/// it: `Type0` chains land on their descendant CIDFont id, simple fonts on
-/// their own id. A program shared with a font outside the candidate set
-/// must not be subset — the other consumer's glyph numbering would break.
-fn font_file_consumers(document: &Document) -> HashMap<ObjectId, Vec<ObjectId>> {
-    let mut consumers: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+/// Map each embedded font program to every font dictionary consuming it across
+/// all three categories: `Type0` fonts (keyed by their own Type0 id, so a
+/// non-candidate Type0 sharing a descendant with a candidate is caught),
+/// `CIDFontType0`/`CIDFontType2` dictionaries, and simple (non-CID) fonts.
+/// A program shared with anything outside the candidate set must not be subset.
+fn font_file_consumers(document: &Document) -> FontFileConsumers {
+    let mut consumers = FontFileConsumers::default();
     for (&object_id, object) in &document.objects {
         let Object::Dictionary(font_dict) = object else {
             continue;
         };
-        if !matches!(font_dict.get(b"Type"), Ok(Object::Name(kind)) if kind.as_slice() == b"Font") {
-            continue;
-        }
-        if matches!(font_dict.get(b"Subtype"), Ok(Object::Name(kind)) if kind.as_slice() == b"Type0")
+        let subtype = match font_dict.get(b"Subtype") {
+            Ok(Object::Name(kind)) => Some(kind.as_slice()),
+            _ => None,
+        };
+        let is_font_type =
+            matches!(font_dict.get(b"Type"), Ok(Object::Name(kind)) if kind.as_slice() == b"Font");
+        if subtype == Some(b"Type0") || (is_font_type && font_dict.get(b"DescendantFonts").is_ok())
         {
             let Some(descendant_id) = font_dict
                 .get(b"DescendantFonts")
@@ -590,13 +614,32 @@ fn font_file_consumers(document: &Document) -> HashMap<ObjectId, Vec<ObjectId>> 
             };
             if let Some(font_file_id) = font_file_of(document, descendant) {
                 consumers
+                    .type0_by_file
                     .entry(font_file_id)
                     .or_default()
-                    .push(descendant_id);
+                    .insert(object_id);
+                consumers
+                    .cidfont_by_file
+                    .entry(font_file_id)
+                    .or_default()
+                    .insert(descendant_id);
             }
-        } else if let Some(font_file_id) = font_file_of(document, font_dict) {
-            // Simple (non-CID) fonts embed FontFile2 directly.
-            consumers.entry(font_file_id).or_default().push(object_id);
+        } else if matches!(subtype, Some(b"CIDFontType0" | b"CIDFontType2")) {
+            if let Some(font_file_id) = font_file_of(document, font_dict) {
+                consumers
+                    .cidfont_by_file
+                    .entry(font_file_id)
+                    .or_default()
+                    .insert(object_id);
+            }
+        } else if is_font_type {
+            if let Some(font_file_id) = font_file_of(document, font_dict) {
+                consumers
+                    .simple_by_file
+                    .entry(font_file_id)
+                    .or_default()
+                    .insert(object_id);
+            }
         }
     }
     consumers
@@ -646,17 +689,30 @@ fn effective_page_resources(document: &Document, page_id: ObjectId) -> Option<&D
     }
 }
 
-/// Walk one content stream (and its form XObjects), attributing the CIDs in
-/// every shown string to the Type0 font that is current at that point.
-/// Returns false when a `Tf` name cannot be resolved here — the caller aborts.
+/// Walk one decompressed content stream (and its form XObjects), attributing
+/// the CIDs in every shown string to the Type0 font that is current at that
+/// point. `initial_type0` carries the caller's inherited graphics-state font
+/// when entering a Form XObject via `Do` (ISO 32000-1 §8.10.1).
+/// Returns false when anything cannot be proven safe (unresolvable `Tf`/`gs`,
+/// Type3 font, `/Pattern`, `ExtGState /SMask`, unwalkable form, syntax error,
+/// or content-stream budget exceeded) — the caller aborts the whole pass.
+#[allow(clippy::too_many_arguments)]
 fn collect_context_cids(
     document: &Document,
-    content: &Content,
+    content_bytes: &[u8],
     resources: &Dictionary,
     candidates: &HashMap<ObjectId, Type0Candidate>,
+    initial_type0: Option<ObjectId>,
     used_cids: &mut HashMap<ObjectId, HashSet<u16>>,
-    visited_forms: &mut HashSet<ObjectId>,
-) -> Result<bool, AppError> {
+    active_forms: &mut HashSet<ObjectId>,
+    visited_forms: &mut HashSet<(ObjectId, Option<ObjectId>)>,
+) -> bool {
+    // Tiling patterns and ExtGState /SMask transparency groups carry their own
+    // content streams that may draw any candidate font — opt out conservatively.
+    if resources_have_unwalked_content(document, resources) {
+        return false;
+    }
+
     let font_dict = resources.get(b"Font").ok().and_then(|entry| match entry {
         Object::Dictionary(dict) => Some(dict),
         Object::Reference(dict_id) => match document.objects.get(dict_id) {
@@ -678,202 +734,222 @@ fn collect_context_cids(
         }
     }
 
-    let mut current_type0: Option<ObjectId> = None;
+    let mut current_type0: Option<ObjectId> = initial_type0;
     // `Tf` lives in the graphics state: `q` snapshots it and `Q` restores
     // it, so text after a `q…Q` interlude belongs to the font selected
     // before it. Unbalanced `Q`s (a hostile stream popping an empty stack)
     // just leave the current font unchanged.
     let mut font_state_stack: Vec<Option<ObjectId>> = Vec::new();
-    for operation in &content.operations {
-        match operation.operator.as_str() {
-            "q" => font_state_stack.push(current_type0),
-            "Q" => {
-                current_type0 = font_state_stack.pop().unwrap_or(current_type0);
-            }
-            "Tf" => {
-                let Some(Object::Name(name)) = operation.operands.first() else {
-                    continue;
+    let walk = visit_content_operations(content_bytes, |op, operands| match op {
+        b"q" => {
+            font_state_stack.push(current_type0);
+            ControlFlow::Continue(())
+        }
+        b"Q" => {
+            current_type0 = font_state_stack.pop().unwrap_or(current_type0);
+            ControlFlow::Continue(())
+        }
+        b"Tf" => {
+            let Some(name) = operands.first().and_then(ContentOperand::as_name) else {
+                return ControlFlow::Continue(());
+            };
+            current_type0 = subsettable_here.get(name).copied();
+            // A font name outside the subsettable set is only dangerous
+            // when it does not resolve at all — it may fall back to this
+            // context through inheritance elsewhere.
+            if current_type0.is_none() {
+                let Some(font_dict) = font_dict else {
+                    return ControlFlow::Break(false);
                 };
-                current_type0 = subsettable_here.get(name).copied();
-                // A font name outside the subsettable set is only dangerous
-                // when it does not resolve at all — it may fall back to this
-                // context through inheritance elsewhere.
-                if current_type0.is_none() {
-                    let Some(font_dict) = font_dict else {
-                        return Ok(false);
-                    };
-                    let Ok(font_entry) = font_dict.get(name.as_slice()) else {
-                        return Ok(false);
-                    };
-                    // Type3 glyph procedures are content streams that may
-                    // select and draw the candidate fonts — a context this
-                    // pass never walks, so one Type3 anywhere aborts.
-                    let font_object = match font_entry {
-                        Object::Reference(font_id) => document.objects.get(font_id),
-                        Object::Dictionary(_) => Some(font_entry),
-                        _ => None,
-                    };
-                    if matches!(
-                        font_object,
-                        Some(Object::Dictionary(font))
-                            if matches!(font.get(b"Subtype"), Ok(Object::Name(subtype)) if subtype.as_slice() == b"Type3")
-                    ) {
-                        return Ok(false);
-                    }
+                let Ok(font_entry) = font_dict.get(name) else {
+                    return ControlFlow::Break(false);
+                };
+                // Type3 glyph procedures are content streams that may
+                // select and draw the candidate fonts — a context this
+                // pass never walks, so one Type3 anywhere aborts.
+                let font_object = match font_entry {
+                    Object::Reference(font_id) => document.objects.get(font_id),
+                    Object::Dictionary(_) => Some(font_entry),
+                    _ => None,
+                };
+                if matches!(
+                    font_object,
+                    Some(Object::Dictionary(font))
+                        if matches!(font.get(b"Subtype"), Ok(Object::Name(subtype)) if subtype.as_slice() == b"Type3")
+                ) {
+                    return ControlFlow::Break(false);
                 }
             }
-            "gs" => {
-                // An ExtGState `/Font [fontRef size]` entry re-selects the
-                // current font by direct object reference (PDF 8.4.5) — the
-                // same graphics-state slot `Tf` writes, so it must reach the
-                // subsetter the same way (and interacts with q/Q identically).
-                let Some(Object::Name(name)) = operation.operands.first() else {
-                    continue;
-                };
-                let Some(extgstate_dict) =
-                    resources
-                        .get(b"ExtGState")
-                        .ok()
-                        .and_then(|entry| match entry {
-                            Object::Dictionary(dict) => Some(dict),
-                            Object::Reference(dict_id) => match document.objects.get(dict_id) {
-                                Some(Object::Dictionary(dict)) => Some(dict),
-                                _ => None,
-                            },
+            ControlFlow::Continue(())
+        }
+        b"gs" => {
+            // An ExtGState `/Font [fontRef size]` entry re-selects the
+            // current font by direct object reference (PDF 8.4.5) — the
+            // same graphics-state slot `Tf` writes, so it must reach the
+            // subsetter the same way (and interacts with q/Q identically).
+            let Some(name) = operands.first().and_then(ContentOperand::as_name) else {
+                return ControlFlow::Continue(());
+            };
+            let Some(extgstate_dict) =
+                resources
+                    .get(b"ExtGState")
+                    .ok()
+                    .and_then(|entry| match entry {
+                        Object::Dictionary(dict) => Some(dict),
+                        Object::Reference(dict_id) => match document.objects.get(dict_id) {
+                            Some(Object::Dictionary(dict)) => Some(dict),
                             _ => None,
-                        })
-                else {
-                    return Ok(false);
-                };
-                let Ok(state_entry) = extgstate_dict.get(name.as_slice()) else {
-                    // A name that does not resolve here may reach a state
-                    // dictionary through inheritance — keep the fonts whole.
-                    return Ok(false);
-                };
-                let state_dict = match state_entry {
-                    Object::Reference(state_id) => match document.objects.get(state_id) {
+                        },
+                        _ => None,
+                    })
+            else {
+                return ControlFlow::Break(false);
+            };
+            let Ok(state_entry) = extgstate_dict.get(name) else {
+                // A name that does not resolve here may reach a state
+                // dictionary through inheritance — keep the fonts whole.
+                return ControlFlow::Break(false);
+            };
+            let state_dict = match state_entry {
+                Object::Reference(state_id) => match document.objects.get(state_id) {
+                    Some(Object::Dictionary(dict)) => Some(dict),
+                    _ => None,
+                },
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            };
+            let Some(state_dict) = state_dict else {
+                return ControlFlow::Break(false);
+            };
+            match state_dict.get(b"Font") {
+                Ok(Object::Array(items)) if items.len() == 2 => {
+                    let Object::Reference(font_id) = &items[0] else {
+                        return ControlFlow::Break(false);
+                    };
+                    // Same Type3 guard as the Tf branch.
+                    if let Some(Object::Dictionary(font)) = document.objects.get(font_id) {
+                        if matches!(
+                            font.get(b"Subtype"),
+                            Ok(Object::Name(subtype)) if subtype.as_slice() == b"Type3"
+                        ) {
+                            return ControlFlow::Break(false);
+                        }
+                    }
+                    current_type0 = candidates.contains_key(font_id).then_some(*font_id);
+                }
+                // A malformed Font entry cannot be tracked — keep the
+                // fonts whole rather than mis-size the subsets.
+                Ok(_) => return ControlFlow::Break(false),
+                // States without /Font leave the selection unchanged.
+                Err(_) => {}
+            }
+            ControlFlow::Continue(())
+        }
+        b"Tj" | b"'" | b"\"" | b"TJ" => {
+            let Some(font_id) = current_type0 else {
+                return ControlFlow::Continue(());
+            };
+            for operand in operands {
+                record_operand_cids(operand, font_id, used_cids);
+            }
+            ControlFlow::Continue(())
+        }
+        b"Do" => {
+            let Some(name) = operands.first().and_then(ContentOperand::as_name) else {
+                return ControlFlow::Continue(());
+            };
+            let Some(xobject_dict) = resources
+                .get(b"XObject")
+                .ok()
+                .and_then(|entry| match entry {
+                    Object::Dictionary(dict) => Some(dict),
+                    Object::Reference(dict_id) => match document.objects.get(dict_id) {
                         Some(Object::Dictionary(dict)) => Some(dict),
                         _ => None,
                     },
-                    Object::Dictionary(dict) => Some(dict),
                     _ => None,
-                };
-                let Some(state_dict) = state_dict else {
-                    return Ok(false);
-                };
-                match state_dict.get(b"Font") {
-                    Ok(Object::Array(items)) if items.len() == 2 => {
-                        let Object::Reference(font_id) = &items[0] else {
-                            return Ok(false);
-                        };
-                        // Same Type3 guard as the Tf branch.
-                        if let Some(Object::Dictionary(font)) = document.objects.get(font_id) {
-                            if matches!(
-                                font.get(b"Subtype"),
-                                Ok(Object::Name(subtype)) if subtype.as_slice() == b"Type3"
-                            ) {
-                                return Ok(false);
-                            }
-                        }
-                        current_type0 = candidates.contains_key(font_id).then_some(*font_id);
-                    }
-                    // A malformed Font entry cannot be tracked — keep the
-                    // fonts whole rather than mis-size the subsets.
-                    Ok(_) => return Ok(false),
-                    // States without /Font leave the selection unchanged.
-                    Err(_) => {}
-                }
+                })
+            else {
+                return ControlFlow::Break(false);
+            };
+            let Ok(Object::Reference(form_id)) = xobject_dict.get(name) else {
+                return ControlFlow::Break(false);
+            };
+            let Some(Object::Stream(form)) = document.objects.get(form_id) else {
+                return ControlFlow::Break(false);
+            };
+            if !matches!(form.dict.get(b"Subtype"), Ok(Object::Name(kind)) if kind.as_slice() == b"Form")
+            {
+                return ControlFlow::Continue(());
             }
-            "Tj" | "'" | "\"" | "TJ" => {
-                let Some(font_id) = current_type0 else {
-                    continue;
-                };
-                for operand in &operation.operands {
-                    match operand {
-                        Object::String(bytes, _) => {
-                            record_cid_bytes(bytes, font_id, used_cids);
-                        }
-                        Object::Array(items) => {
-                            for item in items {
-                                if let Object::String(bytes, _) = item {
-                                    record_cid_bytes(bytes, font_id, used_cids);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            if active_forms.contains(form_id) {
+                // Recursive form cycle — fail closed rather than risking
+                // missed glyph attribution.
+                return ControlFlow::Break(false);
             }
-            "Do" => {
-                let Some(Object::Name(name)) = operation.operands.first() else {
-                    continue;
-                };
-                let Some(xobject_dict) =
-                    resources
-                        .get(b"XObject")
-                        .ok()
-                        .and_then(|entry| match entry {
-                            Object::Dictionary(dict) => Some(dict),
-                            Object::Reference(dict_id) => match document.objects.get(dict_id) {
-                                Some(Object::Dictionary(dict)) => Some(dict),
-                                _ => None,
-                            },
+            // Key visited forms by `(form_id, inherited_font)` so a form
+            // invoked under two different inherited Type0 fonts attributes its
+            // text to both while still deduplicating identical calls.
+            if !visited_forms.insert((*form_id, current_type0)) {
+                return ControlFlow::Continue(());
+            }
+            // A form without its own /Resources may resolve fonts against
+            // the page's — unresolvable, so abort.
+            let Some(form_resources) =
+                form.dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(|entry| match entry {
+                        Object::Dictionary(dict) => Some(dict),
+                        Object::Reference(dict_id) => match document.objects.get(dict_id) {
+                            Some(Object::Dictionary(dict)) => Some(dict),
                             _ => None,
-                        })
-                else {
-                    return Ok(false);
-                };
-                let Some(Object::Reference(form_id)) = xobject_dict.get(name.as_slice()).ok()
-                else {
-                    return Ok(false);
-                };
-                if !visited_forms.insert(*form_id) {
-                    continue;
-                }
-                let Some(Object::Stream(form)) = document.objects.get(form_id) else {
-                    return Ok(false);
-                };
-                if !matches!(form.dict.get(b"Subtype"), Ok(Object::Name(kind)) if kind.as_slice() == b"Form")
-                {
-                    continue;
-                }
-                // A form without its own /Resources may resolve fonts against
-                // the page's — unresolvable, so abort.
-                let Some(form_resources) =
-                    form.dict
-                        .get(b"Resources")
-                        .ok()
-                        .and_then(|entry| match entry {
-                            Object::Dictionary(dict) => Some(dict),
-                            Object::Reference(dict_id) => match document.objects.get(dict_id) {
-                                Some(Object::Dictionary(dict)) => Some(dict),
-                                _ => None,
-                            },
-                            _ => None,
-                        })
-                else {
-                    return Ok(false);
-                };
-                let form_content = match decode_form_content(document, *form_id) {
-                    Some(decoded) => decoded,
-                    None => return Ok(false),
-                };
-                if !collect_context_cids(
-                    document,
-                    &form_content,
-                    form_resources,
-                    candidates,
-                    used_cids,
-                    visited_forms,
-                )? {
-                    return Ok(false);
-                }
+                        },
+                        _ => None,
+                    })
+            else {
+                return ControlFlow::Break(false);
+            };
+            let Some(form_content_bytes) = form_content_bytes(document, *form_id) else {
+                return ControlFlow::Break(false);
+            };
+            active_forms.insert(*form_id);
+            let ok = collect_context_cids(
+                document,
+                &form_content_bytes,
+                form_resources,
+                candidates,
+                current_type0,
+                used_cids,
+                active_forms,
+                visited_forms,
+            );
+            active_forms.remove(form_id);
+            if !ok {
+                return ControlFlow::Break(false);
             }
-            _ => {}
+            ControlFlow::Continue(())
         }
-    }
+        _ => ControlFlow::Continue(()),
+    });
 
-    Ok(true)
+    matches!(walk, Ok(None))
+}
+
+fn record_operand_cids(
+    operand: &ContentOperand,
+    font_id: ObjectId,
+    used_cids: &mut HashMap<ObjectId, HashSet<u16>>,
+) {
+    match operand {
+        ContentOperand::String(bytes) => record_cid_bytes(bytes, font_id, used_cids),
+        ContentOperand::Array(items) => {
+            for item in items {
+                record_operand_cids(item, font_id, used_cids);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn record_cid_bytes(
@@ -887,14 +963,12 @@ fn record_cid_bytes(
     }
 }
 
-fn decode_form_content(document: &Document, form_id: ObjectId) -> Option<Content> {
+fn form_content_bytes(document: &Document, form_id: ObjectId) -> Option<Vec<u8>> {
     let Object::Stream(form) = document.objects.get(&form_id)? else {
         return None;
     };
-    let bytes = form
-        .get_plain_content_with_limit(MAX_CONTENT_STREAM_BYTES)
-        .ok()?;
-    Content::decode(&bytes).ok()
+    form.get_plain_content_with_limit(MAX_CONTENT_STREAM_BYTES)
+        .ok()
 }
 
 /// CID → glyph id through the font's own mapping. `None` only for a CFF
