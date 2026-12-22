@@ -57,6 +57,7 @@ import uniffi.pdfcompressor.FfiAnalysis
 import uniffi.pdfcompressor.FfiCompressResult
 import java.io.File
 import java.io.IOException
+import java.util.UUID
 
 /**
  * MVP single-file flow (Phase 3): SAF pick → analyze → preset picker (Auto
@@ -77,7 +78,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleSendIntent(intent)
+        // Only consume ACTION_SEND on a fresh launch; configuration/theme/locale
+        // recreations carry the original launch Intent and must not replay it
+        // (which would cancel in-flight work or wipe a finished result).
+        if (savedInstanceState == null) {
+            handleSendIntent(intent)
+        }
         val settingsRepository = SettingsRepository(applicationContext)
         setContent {
             // Null until DataStore's first real emission. The side effects
@@ -121,6 +127,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleSendIntent(intent)
     }
 
@@ -132,7 +139,12 @@ class MainActivity : AppCompatActivity() {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(Intent.EXTRA_STREAM)
         }
-        if (uri != null) sharedPdf.value = uri
+        if (uri != null) {
+            sharedPdf.value = uri
+            // Clear the consumed action so any subsequent recreation cannot replay it.
+            intent.action = null
+            intent.removeExtra(Intent.EXTRA_STREAM)
+        }
     }
 }
 
@@ -554,21 +566,37 @@ fun queryDisplayName(context: Context, uri: Uri): String? =
         }
     }.getOrNull()
 
-private fun suggestedOutputName(displayName: String): String =
-    displayName.removeSuffix(".pdf") + "_optimized.pdf"
+private fun sanitizeDisplayName(displayName: String): String {
+    val leaf = displayName
+        .replace('\\', '/')
+        .substringAfterLast('/')
+        .replace(Regex("[\\u0000-\\u001F]"), "")
+        .trim()
+    return if (leaf.isEmpty() || leaf == "." || leaf == "..") "document.pdf" else leaf
+}
 
-/** Share the optimized copy through the system sheet. The bytes land in the
- *  FileProvider-backed cache first so the receiver gets a revocable
- *  content:// grant instead of our raw storage. */
+private fun suggestedOutputName(displayName: String): String {
+    val safe = sanitizeDisplayName(displayName)
+    return safe.replace(Regex("(?i)\\.pdf$"), "") + "_optimized.pdf"
+}
+
+/** Share the optimized copy through the system sheet. The bytes land under an
+ *  internal UUID filename inside `cache/shared`, verified for canonical
+ *  containment BEFORE writing so untrusted provider display names can never
+ *  traverse out of the shared cache directory. */
 private suspend fun shareResult(context: Context, done: Stage.Done) {
     runCatching {
         val name = suggestedOutputName(done.displayName)
         val uri = withContext(Dispatchers.IO) {
             val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+            val canonicalDir = dir.canonicalFile
             // One shared payload at a time: stale copies would otherwise
             // accumulate in the cache until the system reclaims it.
-            dir.listFiles()?.forEach { it.delete() }
-            val file = File(dir, name)
+            canonicalDir.listFiles()?.forEach { it.delete() }
+            val file = File(canonicalDir, "${UUID.randomUUID()}.pdf").canonicalFile
+            if (file.parentFile != canonicalDir) {
+                throw SecurityException("Refusing to write shared PDF outside cache/shared")
+            }
             file.writeBytes(done.result.bytes)
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         }

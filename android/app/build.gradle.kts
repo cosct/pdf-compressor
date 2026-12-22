@@ -1,8 +1,18 @@
+import com.android.build.api.artifact.SingleArtifact
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
+import java.util.zip.ZipFile
+
+// Single source of truth for the Android ABIs built by scripts/build-android-libs.sh
+// and packaged into the APK. Filtering here strips 32-bit JNI stubs pulled in by
+// transitive AARs (e.g. JNA's armeabi-v7a/x86) so the APK can never install on an
+// ABI that lacks libpdf_core_ffi.so.
+val supportedAbis = listOf("arm64-v8a", "x86_64")
 
 plugins {
     id("com.android.application")
@@ -23,6 +33,9 @@ android {
         minSdk = 26
         targetSdk = 36
         vectorDrawables { useSupportLibrary = true }
+        ndk {
+            abiFilters += supportedAbis
+        }
     }
 
     buildTypes {
@@ -104,7 +117,7 @@ abstract class RustJniTask : DefaultTask() {
                 add(outputDirectory.get().asFile.absolutePath)
             })
         }
-        listOf("arm64-v8a", "x86_64").forEach { abi ->
+        supportedAbis.forEach { abi ->
             check(outputDirectory.file("$abi/libpdf_core_ffi.so").get().asFile.length() > 0) {
                 "Missing native engine for $abi"
             }
@@ -112,12 +125,56 @@ abstract class RustJniTask : DefaultTask() {
     }
 }
 
+// Verify every built APK only ships whitelisted ABIs and pairs libjnidispatch.so
+// with libpdf_core_ffi.so for every installable ABI.
+abstract class VerifyApkAbisTask : DefaultTask() {
+    @get:InputDirectory abstract val apkDir: DirectoryProperty
+    @get:Input abstract val expectedAbis: ListProperty<String>
+
+    @TaskAction fun verify() {
+        val allowed = expectedAbis.get().toSet()
+        val apks = apkDir.get().asFile.walkTopDown().filter { it.isFile && it.extension == "apk" }.toList()
+        check(apks.isNotEmpty()) { "No APK found in ${apkDir.get().asFile}" }
+        for (apk in apks) {
+            val libsByAbi = mutableMapOf<String, MutableSet<String>>()
+            ZipFile(apk).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val name = entries.nextElement().name
+                    if (!name.startsWith("lib/") || !name.endsWith(".so")) continue
+                    val parts = name.split('/')
+                    if (parts.size == 3) {
+                        libsByAbi.getOrPut(parts[1]) { mutableSetOf() }.add(parts[2])
+                    }
+                }
+            }
+            check(libsByAbi.keys == allowed) {
+                "APK ${apk.name} packaged ABIs ${libsByAbi.keys}, expected exactly $allowed"
+            }
+            for ((abi, libs) in libsByAbi) {
+                check("libpdf_core_ffi.so" in libs && "libjnidispatch.so" in libs) {
+                    "APK ${apk.name} ABI $abi is missing required JNI libraries (found: $libs)"
+                }
+            }
+        }
+    }
+}
+
 androidComponents.onVariants { variant ->
-    val rust = tasks.register<RustJniTask>("buildRust${variant.name.replaceFirstChar { it.uppercase() }}") {
+    val capName = variant.name.replaceFirstChar { it.uppercase() }
+    val rust = tasks.register<RustJniTask>("buildRust$capName") {
         releaseBuild.set(variant.buildType == "release")
         outputDirectory.set(layout.buildDirectory.dir("generated/rust/${variant.name}"))
         // Always let cargo validate its own dependency graph/toolchain.
         outputs.upToDateWhen { false }
     }
     variant.sources.jniLibs?.addGeneratedSourceDirectory(rust, RustJniTask::outputDirectory)
+
+    val verifyAbis = tasks.register<VerifyApkAbisTask>("verifyApkAbis$capName") {
+        apkDir.set(variant.artifacts.get(SingleArtifact.APK))
+        expectedAbis.set(supportedAbis)
+    }
+    tasks.matching { it.name == "assemble$capName" }.configureEach {
+        finalizedBy(verifyAbis)
+    }
 }

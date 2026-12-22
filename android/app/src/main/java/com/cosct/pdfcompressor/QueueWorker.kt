@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.core.app.NotificationCompat
 import androidx.core.net.toUri
 import androidx.datastore.preferences.core.edit
@@ -22,13 +23,17 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import uniffi.pdfcompressor.FfiException
 import java.io.IOException
 import java.util.UUID
@@ -85,6 +90,7 @@ class QueueWorker(
                         id = requests[index].id,
                         name = queryDisplayName(context, uri) ?: "document.pdf",
                         enqueuedAt = batch + index,
+                        sourceUri = uri.toString(),
                     )
                 },
             )
@@ -102,6 +108,7 @@ class QueueWorker(
 
         setForeground(foregroundInfo(displayName, 0))
 
+        var terminal = false
         try {
             val bytes = readPdf(applicationContext, uri)
 
@@ -143,14 +150,17 @@ class QueueWorker(
                 output.putString(OUT_OUTPUT_URI, written.toString())
                 output.putLong(OUT_SAVED, result.savedBytes.toLong())
             }
+            terminal = true
             return Result.success(output.build())
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (cancelled: FfiException.Cancelled) {
+            terminal = true
             return Result.success(
                 workDataOf(OUT_PERCENT to 100, OUT_ERROR to "cancelled"),
             )
         } catch (failure: FfiException) {
+            terminal = true
             val mapped = engineErrorMessage(failure, applicationContext)
             val message = applicationContext.getString(
                 mapped.messageRes,
@@ -160,22 +170,73 @@ class QueueWorker(
                 workDataOf(OUT_PERCENT to 100, OUT_ERROR to message),
             )
         } catch (io: Exception) {
+            terminal = true
             return Result.success(
                 workDataOf(OUT_PERCENT to 100, OUT_ERROR to (io.message ?: "I/O error")),
             )
+        } finally {
+            // Release the queued item's source URI permission once this work
+            // reaches a terminal outcome (unless still referenced by recents,
+            // output tree, or another active queue item).
+            if (terminal) {
+                withContext(NonCancellable) {
+                    runCatching {
+                        QueueMetaStore.clearSourceUri(applicationContext, id)
+                        releaseUnusedPersistableGrants(applicationContext)
+                    }
+                }
+            }
         }
     }
 
-    /** Each item owns its output URI; failed writes are removed best-effort. */
-    private suspend fun writeToTree(tree: Uri, displayName: String, bytes: ByteArray): Uri = withContext(Dispatchers.IO) {
-        val dir = DocumentFile.fromTreeUri(applicationContext, tree)
-            ?: throw IOException("output tree not accessible")
-        val base = displayName.replace(Regex("(?i)\\.pdf$"), "") + "_optimized"
-        val doc = dir.createFile("application/pdf", base)
-            ?: throw IOException("cannot create output document")
-        writeNewPdf(applicationContext, doc.uri, bytes)
-        doc.uri
-    }
+    /** Each work ID owns at most one pending output URI in [QueueMetaStore].
+     *  Retries clean up any previously interrupted/orphaned URI for this work ID
+     *  before creating a new file, and cancellation/failure deletes the newly
+     *  created document under [NonCancellable] so no orphan is left behind. */
+    private suspend fun writeToTree(tree: Uri, displayName: String, bytes: ByteArray): Uri =
+        withContext(Dispatchers.IO) {
+            // Reclaim any orphan document left behind by an earlier killed attempt.
+            QueueMetaStore.takePendingOutput(applicationContext, id)?.let { stale ->
+                runCatching {
+                    DocumentsContract.deleteDocument(applicationContext.contentResolver, stale.toUri())
+                }
+            }
+            currentCoroutineContext().ensureActive()
+
+            val dir = DocumentFile.fromTreeUri(applicationContext, tree)
+                ?: throw IOException("output tree not accessible")
+            val base = displayName
+                .replace('\\', '/')
+                .substringAfterLast('/')
+                .replace(Regex("(?i)\\.pdf$"), "")
+                .ifBlank { "document" } + "_optimized"
+            val doc = dir.createFile("application/pdf", base)
+                ?: throw IOException("cannot create output document")
+
+            // Record ownership immediately after creation so process death or
+            // cancellation can always reclaim this exact URI.
+            withContext(NonCancellable) {
+                QueueMetaStore.setPendingOutput(applicationContext, id, doc.uri.toString())
+            }
+            try {
+                currentCoroutineContext().ensureActive()
+                writeNewPdf(applicationContext, doc.uri, bytes)
+                withContext(NonCancellable) {
+                    QueueMetaStore.clearPendingOutput(applicationContext, id)
+                }
+                doc.uri
+            } catch (failure: Throwable) {
+                withContext(NonCancellable) {
+                    runCatching {
+                        DocumentsContract.deleteDocument(applicationContext.contentResolver, doc.uri)
+                    }
+                    runCatching {
+                        QueueMetaStore.clearPendingOutput(applicationContext, id)
+                    }
+                }
+                throw failure
+            }
+        }
 
     private fun foregroundInfo(displayName: String, percent: Int): ForegroundInfo {
         val manager = applicationContext.getSystemService(NotificationManager::class.java)
@@ -218,6 +279,7 @@ data class QueueItemMeta(
     val id: UUID,
     val name: String,
     val enqueuedAt: Long,
+    val sourceUri: String? = null,
 )
 
 private val Context.queueMetaDataStore by preferencesDataStore(name = "queue_meta")
@@ -225,28 +287,57 @@ private val Context.queueMetaDataStore by preferencesDataStore(name = "queue_met
 object QueueMetaStore {
 
     private val KEY = stringPreferencesKey("items")
+    private val KEY_PENDING_OUTPUTS = stringPreferencesKey("pending_outputs")
 
     private fun encode(list: List<QueueItemMeta>): String =
         list.joinToString("\n") { meta ->
-            "${meta.id}|${meta.enqueuedAt}|${meta.name.replace("|", "/")}"
+            val safeName = meta.name.replace("|", "/").replace("\n", " ")
+            val safeUri = (meta.sourceUri ?: "").replace("|", "").replace("\n", "")
+            "${meta.id}|${meta.enqueuedAt}|$safeUri|$safeName"
         }
 
     private fun decode(raw: String): List<QueueItemMeta> =
         raw.lines().mapNotNull { line ->
-            val parts = line.split("|", limit = 3)
-            if (parts.size == 3) {
-                runCatching {
+            val parts = line.split("|", limit = 4)
+            when (parts.size) {
+                4 -> runCatching {
+                    QueueItemMeta(
+                        id = UUID.fromString(parts[0]),
+                        name = parts[3],
+                        enqueuedAt = parts[1].toLong(),
+                        sourceUri = parts[2].ifEmpty { null },
+                    )
+                }.getOrNull()
+                3 -> runCatching {
                     QueueItemMeta(UUID.fromString(parts[0]), parts[2], parts[1].toLong())
                 }.getOrNull()
-            } else {
-                null
+                else -> null
             }
         }
+
+    private fun encodePending(map: Map<UUID, String>): String =
+        map.entries.joinToString("\n") { (id, uri) -> "$id|${uri.replace("\n", "")}" }
+
+    private fun decodePending(raw: String): MutableMap<UUID, String> {
+        val map = LinkedHashMap<UUID, String>()
+        for (line in raw.lines()) {
+            val parts = line.split("|", limit = 2)
+            if (parts.size == 2 && parts[1].isNotEmpty()) {
+                runCatching { map[UUID.fromString(parts[0])] = parts[1] }
+            }
+        }
+        return map
+    }
 
     fun metas(context: Context): Flow<Map<UUID, QueueItemMeta>> =
         context.queueMetaDataStore.data.map { prefs ->
             decode(prefs[KEY] ?: "").associateBy { it.id }
         }
+
+    suspend fun activeSourceUris(context: Context): Set<String> =
+        decode(context.queueMetaDataStore.data.first()[KEY] ?: "")
+            .mapNotNull { it.sourceUri }
+            .toSet()
 
     suspend fun add(context: Context, items: List<QueueItemMeta>) {
         context.queueMetaDataStore.edit { prefs ->
@@ -254,12 +345,66 @@ object QueueMetaStore {
         }
     }
 
-    /** Drop entries whose work is gone (pruned/cancelled queue), so the
-     *  store tracks WorkManager's DB instead of growing forever. */
+    suspend fun clearSourceUri(context: Context, id: UUID) {
+        context.queueMetaDataStore.edit { prefs ->
+            val updated = decode(prefs[KEY] ?: "").map { meta ->
+                if (meta.id == id) meta.copy(sourceUri = null) else meta
+            }
+            prefs[KEY] = encode(updated)
+        }
+    }
+
+    suspend fun setPendingOutput(context: Context, id: UUID, uri: String) {
+        context.queueMetaDataStore.edit { prefs ->
+            val map = decodePending(prefs[KEY_PENDING_OUTPUTS] ?: "")
+            map[id] = uri
+            prefs[KEY_PENDING_OUTPUTS] = encodePending(map)
+        }
+    }
+
+    suspend fun clearPendingOutput(context: Context, id: UUID) {
+        context.queueMetaDataStore.edit { prefs ->
+            val map = decodePending(prefs[KEY_PENDING_OUTPUTS] ?: "")
+            if (map.remove(id) != null) {
+                prefs[KEY_PENDING_OUTPUTS] = encodePending(map)
+            }
+        }
+    }
+
+    suspend fun takePendingOutput(context: Context, id: UUID): String? {
+        var existing: String? = null
+        context.queueMetaDataStore.edit { prefs ->
+            val map = decodePending(prefs[KEY_PENDING_OUTPUTS] ?: "")
+            existing = map.remove(id)
+            if (existing != null) {
+                prefs[KEY_PENDING_OUTPUTS] = encodePending(map)
+            }
+        }
+        return existing
+    }
+
+    /** Drop entries whose work is gone (pruned/cancelled queue), reclaim any
+     *  orphaned pending output documents for removed work IDs, and release
+     *  stale persistable URI permissions so the store never leaks grants. */
     suspend fun retain(context: Context, liveIds: Set<UUID>) {
+        val orphans = mutableListOf<String>()
         context.queueMetaDataStore.edit { prefs ->
             prefs[KEY] = encode(decode(prefs[KEY] ?: "").filter { it.id in liveIds })
+            val pending = decodePending(prefs[KEY_PENDING_OUTPUTS] ?: "")
+            val staleIds = pending.keys.filter { it !in liveIds }
+            for (staleId in staleIds) {
+                pending.remove(staleId)?.let { orphans.add(it) }
+            }
+            if (staleIds.isNotEmpty()) {
+                prefs[KEY_PENDING_OUTPUTS] = encodePending(pending)
+            }
         }
+        for (orphanUri in orphans) {
+            runCatching {
+                DocumentsContract.deleteDocument(context.contentResolver, orphanUri.toUri())
+            }
+        }
+        runCatching { releaseUnusedPersistableGrants(context) }
     }
 }
 

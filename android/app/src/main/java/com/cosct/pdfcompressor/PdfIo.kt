@@ -73,7 +73,7 @@ internal fun writeOwnedOutput(
                 offset += count
             }
         } ?: throw IOException("Cannot open output document")
-    } catch (failure: Exception) {
+    } catch (failure: Throwable) {
         runCatching { delete() }
         throw failure
     }

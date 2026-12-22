@@ -1,10 +1,12 @@
 package com.cosct.pdfcompressor
 
 import android.content.Context
+import android.content.Intent
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
@@ -65,6 +67,7 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setOutputTree(tree: String) {
         context.settingsDataStore.edit { it[Keys.OUTPUT_TREE] = tree }
+        releaseUnusedPersistableGrants(context)
     }
 
     /** Recently picked documents (Phase 5), newest first, capped at 10.
@@ -81,6 +84,7 @@ class SettingsRepository(private val context: Context) {
                 .filter { it.uri != uri }).take(10)
             prefs[Keys.RECENTS] = encodeRecents(merged)
         }
+        releaseUnusedPersistableGrants(context)
     }
 
     suspend fun removeRecent(uri: String) {
@@ -89,6 +93,15 @@ class SettingsRepository(private val context: Context) {
                 decodeRecents(prefs[Keys.RECENTS] ?: "").filter { it.uri != uri },
             )
         }
+        releaseUnusedPersistableGrants(context)
+    }
+
+    suspend fun activePersistedUris(): Set<String> {
+        val prefs = context.settingsDataStore.data.first()
+        val keep = mutableSetOf<String>()
+        prefs[Keys.OUTPUT_TREE]?.takeIf { it.isNotEmpty() }?.let { keep.add(it) }
+        decodeRecents(prefs[Keys.RECENTS] ?: "").forEach { keep.add(it.uri) }
+        return keep
     }
 
     private fun encodeRecents(list: List<RecentFile>): String =
@@ -99,6 +112,26 @@ class SettingsRepository(private val context: Context) {
             val parts = line.split("|", limit = 2)
             if (parts.size == 2 && parts[0].isNotEmpty()) RecentFile(parts[0], parts[1]) else null
         }
+}
+
+/** Release any persisted SAF URI permissions that are no longer referenced by
+ *  the active output tree, recent-files list, or in-flight background queue
+ *  items. Prevents Android's per-app persisted grant cap from evicting the
+ *  user's active output tree grant over long-term use or large batches. */
+internal suspend fun releaseUnusedPersistableGrants(context: Context) {
+    val keep = SettingsRepository(context).activePersistedUris() +
+        QueueMetaStore.activeSourceUris(context)
+    val resolver = context.contentResolver
+    for (permission in resolver.persistedUriPermissions) {
+        val uriString = permission.uri.toString()
+        if (uriString in keep) continue
+        var flags = 0
+        if (permission.isReadPermission) flags = flags or Intent.FLAG_GRANT_READ_URI_PERMISSION
+        if (permission.isWritePermission) flags = flags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        if (flags != 0) {
+            runCatching { resolver.releasePersistableUriPermission(permission.uri, flags) }
+        }
+    }
 }
 
 data class RecentFile(val uri: String, val name: String)
